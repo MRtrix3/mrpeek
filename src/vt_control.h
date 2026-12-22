@@ -49,8 +49,8 @@ namespace MR {
 
     enum MouseButton {
       MouseLeft, MouseMiddle, MouseRight,
-      MouseRelease, MouseWheelUp, MouseWheelDown, MouseMoveLeft,
-      MouseMoveMiddle, MouseMoveRight
+      MouseRelease, MouseWheelUp, MouseWheelDown, MouseWheelLeft, MouseWheelRight,
+      MouseMoveLeft, MouseMoveMiddle, MouseMoveRight, MouseUnknown
     };
 
     constexpr inline int Ctrl (int c) { return c & 0x1F; }
@@ -67,7 +67,11 @@ namespace MR {
         case 0x22: return MouseMoveRight;
         case 0x40: return MouseWheelUp;
         case 0x41: return MouseWheelDown;
-        default: throw Exception ("unexpected mouse button");
+        case 0x42: return MouseWheelLeft;
+        case 0x43: return MouseWheelRight;
+        default:
+          WARN (MR::printf ("unexpected mouse button: 0x%02x", c & 0x63));
+          return MouseUnknown;
       }
     }
 

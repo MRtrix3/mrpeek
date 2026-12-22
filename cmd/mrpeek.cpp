@@ -773,6 +773,12 @@ class CallBack : public EventLoop::CallBack
           case MouseWheelDown:
             focus[slice_axis] -= mod ? 10 : 1;
             break;
+          case MouseWheelLeft:
+            event = Left;
+            break;
+          case MouseWheelRight:
+            event = Right;
+            break;
           case MouseMoveLeft:
             focus[x_axis] += xp-x;
             focus[y_axis] += yp-y;
@@ -785,7 +791,8 @@ class CallBack : public EventLoop::CallBack
 
         xp = x;
         yp = y;
-        return true;
+        if (event == MouseEvent)
+          return true;
       }
 
       switch (event) {
