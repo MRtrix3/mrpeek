@@ -12,6 +12,7 @@
 #include "vt_control.h"
 #include "debug.h"
 #include "mrtrix.h"
+#include "signal_handler.h"
 
 
 // implementation mostly gleaned from various sites, particularly:
@@ -57,7 +58,9 @@ namespace MR {
       tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw);
 #endif
 
-      std::cout << CursorOff << MouseTrackingOn;
+      SignalHandler::on_signal (exit_raw_mode);
+
+      std::cout << AlternateScreen << CursorOff << MouseTrackingOn;
       std::cout.flush();
     }
 
@@ -67,7 +70,7 @@ namespace MR {
 #ifndef MRTRIX_WINDOWS
       tcsetattr(STDIN_FILENO, TCSAFLUSH, &orig_termios);
 #endif
-      std::cout << CursorOn << MouseTrackingOff << "\n";
+      std::cout << MainScreen << CursorOn << MouseTrackingOff;
       std::cout.flush();
     }
 
