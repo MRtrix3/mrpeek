@@ -648,6 +648,7 @@ void show_help ()
     + key ("up/down", "previous/next slice")
     + key ("left/right", "previous/next volume (axis 3)")
     + key ("Shift+left/right, [/]", "previous/next higher dimension (axis 4+)")
+    + key ("g / G", "go to volume (axis 3) / higher dimension (axis 4+)")
     + key ("a / s / c", "axial / sagittal / coronal projection")
     + key ("o", "toggle orthoview")
     + key ("m", "toggle image display")
@@ -702,6 +703,10 @@ bool query_int (const std::string& prompt,
     {
       if (event == CarriageReturn)
         return false;
+      if (event == Escape) {
+        response.clear();
+        return false;
+      }
       if (event >= '0' && event <= '9') {
         response += char(event);
         std::cout << char(event);
@@ -871,6 +876,29 @@ class CallBack : public EventLoop::CallBack
         case '[': step_axis (high_axis, -1); break;
         case ']': step_axis (high_axis, +1); break;
         case 'f': crosshair = !crosshair; break;
+        case 'g': {
+                    int n;
+                    if (image.ndim() > 3) {
+                      if (query_int ("go to volume (axis 3) [0 ... " + str(image.size(3)-1) + "]: ",
+                            n, 0, image.size(3)-1))
+                        image.index(3) = n;
+                    }
+                    else {
+                      if (query_int ("go to slice [0 ... " + str(image.size(slice_axis)-1) + "]: ",
+                            n, 0, image.size(slice_axis)-1))
+                        focus[slice_axis] = n;
+                    }
+                  } break;
+        case 'G': {
+                    if (high_axis < 0) {
+                      need_update = false;
+                      break;
+                    }
+                    int n;
+                    if (query_int ("go to index (axis " + str(high_axis) + ") [0 ... " + str(image.size(high_axis)-1) + "]: ",
+                          n, 0, image.size(high_axis)-1))
+                      image.index(high_axis) = n;
+                  } break;
         case 'v': if (image.ndim() > 4) { high_axis = (high_axis - 3) % (image.ndim() - 4) + 4; } break;
         case 'a': slice_axis = 2; if (!orthoview) std::cout << ClearScreen; break;
         case 's': slice_axis = 0; if (!orthoview) std::cout << ClearScreen; break;
