@@ -24,6 +24,7 @@ namespace MR {
 
     constexpr const char* TextUnderscore = "\x1b[4m";
     constexpr const char* TextForegroundYellow = "\x1b[33m";
+    constexpr const char* TextForegroundCyan = "\x1b[36m";
     constexpr const char* TextReset = "\x1b[0m";
 
     constexpr const char* MouseTrackingOn = "\x1b[?1002h";
@@ -31,6 +32,7 @@ namespace MR {
 
     constexpr const char* UpDownArrow = "\u2194";
     constexpr const char* LeftRightArrow = "\u2195";
+    constexpr const char* DoubleLeftRightArrow = "\u21d4";
 
     constexpr const char* RequestCursorPosition = "\x1b[6n";
     constexpr const char* QueryIsSixelSupported = "\x1b[c";
@@ -46,6 +48,9 @@ namespace MR {
     constexpr int CSImask = 0x0100;
     constexpr int MouseEvent = 0x1000;
     constexpr int FunctionKey = 0x2000;
+    constexpr int ShiftMask = 0x10000;
+    constexpr int AltMask   = 0x20000;
+    constexpr int CtrlMask  = 0x40000;
 
     enum MouseButton {
       MouseLeft, MouseMiddle, MouseRight,

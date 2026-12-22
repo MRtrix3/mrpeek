@@ -141,7 +141,7 @@ using CubicReslicer = Adapter::Reslice<Interp::Cubic, ImageType>;
 // Global variables to hold slide dislay parameters:
 // These will need to be moved into a struct/class eventually...
 int levels = 32;
-int x_axis, y_axis, slice_axis = 2, plot_axis = slice_axis, vol_axis = -1;
+int x_axis, y_axis, slice_axis = 2, plot_axis = slice_axis, high_axis = -1;
 value_type pmin = DEFAULT_PMIN, pmax = DEFAULT_PMAX, zoom = 1.0;
 bool crosshair = true, colorbar = true, orthoview = true, interactive = true;
 bool do_plot = false, show_image = true, interpolate = false, show_text = true;
@@ -230,8 +230,12 @@ inline std::string show_focus (ImageType& image)
     out += str(focus[d]) + TextReset + " ";
   }
   for (int n = 3; n < int(image.ndim()); ++n) {
-    if (n == vol_axis && arrow_mode == ARROW_SLICEVOL)
-      out += std::string(UpDownArrow) + TextForegroundYellow;
+    if (arrow_mode == ARROW_SLICEVOL) {
+      if (n == 3)
+        out += std::string(UpDownArrow) + TextForegroundYellow;
+      else if (n == high_axis)
+        out += std::string(DoubleLeftRightArrow) + TextForegroundCyan;
+    }
     out += str(image.index(n)) + TextReset + " ";
   }
   out += "] ";
@@ -642,12 +646,13 @@ void show_help ()
     + key ("mrpeek key bindings:", "")
     + move_cursor(Down,1)
     + key ("up/down", "previous/next slice")
-    + key ("left/right", "previous/next volume")
+    + key ("left/right", "previous/next volume (axis 3)")
+    + key ("Shift+left/right, [/]", "previous/next higher dimension (axis 4+)")
     + key ("a / s / c", "axial / sagittal / coronal projection")
     + key ("o", "toggle orthoview")
     + key ("m", "toggle image display")
     + key ("t", "toggle text overlay")
-    + key ("v", "choose volume dimension")
+    + key ("v", "choose higher dimension (axis 4+)")
     + key ("- / +", "zoom out / in")
     + key ("x / <space>", "toggle arrow key crosshairs control")
     + key ("b", "toggle arrow key brightness control")
@@ -774,10 +779,10 @@ class CallBack : public EventLoop::CallBack
             focus[slice_axis] -= mod ? 10 : 1;
             break;
           case MouseWheelLeft:
-            event = Left;
+            event = mod ? (ShiftMask | Left) : Left;
             break;
           case MouseWheelRight:
-            event = Right;
+            event = mod ? (ShiftMask | Right) : Right;
             break;
           case MouseMoveLeft:
             focus[x_axis] += xp-x;
@@ -795,6 +800,17 @@ class CallBack : public EventLoop::CallBack
           return true;
       }
 
+      auto step_axis = [&] (int axis, int delta) {
+        if (axis < 0 || axis >= int(image.ndim()))
+          return;
+        ssize_t idx = image.index(axis) + delta;
+        if (idx < 0)
+          idx = image.size(axis) - 1;
+        else if (idx >= image.size(axis))
+          idx = 0;
+        image.index(axis) = idx;
+      };
+
       switch (event) {
         case Up:
           switch(arrow_mode) {
@@ -810,28 +826,52 @@ class CallBack : public EventLoop::CallBack
             case ARROW_COLOUR:    colourmaps[1].update_scaling (0, 1); break;
             default: break;
           } break;
+        case ShiftMask | Up:
+          switch(arrow_mode) {
+            case ARROW_SLICEVOL:  focus[slice_axis] += 10; break;
+            case ARROW_CROSSHAIR: focus[y_axis] += 10; break;
+            case ARROW_COLOUR:    colourmaps[1].update_scaling (0, -10); break;
+            default: break;
+          } break;
+        case ShiftMask | Down:
+          switch(arrow_mode) {
+            case ARROW_SLICEVOL:  focus[slice_axis] -= 10; break;
+            case ARROW_CROSSHAIR: focus[y_axis] -= 10; break;
+            case ARROW_COLOUR:    colourmaps[1].update_scaling (0, 10); break;
+            default: break;
+          } break;
         case Left:
           switch(arrow_mode) {
-            case ARROW_SLICEVOL:  if (vol_axis >= 0) {
-                                    --image.index(vol_axis);
-                                    if (image.index(vol_axis) < 0) image.index(vol_axis) = image.size(vol_axis) - 1; }
-                                  break;
+            case ARROW_SLICEVOL:  step_axis (3, -1); break;
             case ARROW_CROSSHAIR: ++focus[x_axis]; break;
             case ARROW_COLOUR:    colourmaps[1].update_scaling (-1, 0); break;
             default: break;
           } break;
         case Right:
           switch(arrow_mode) {
-            case ARROW_SLICEVOL:  if (vol_axis >= 0) {
-                                    ++image.index(vol_axis);
-                                    if (image.index(vol_axis) >= image.size(vol_axis)) image.index(vol_axis) = 0; }
-                                  break;
+            case ARROW_SLICEVOL:  step_axis (3, +1); break;
             case ARROW_CROSSHAIR: --focus[x_axis]; break;
             case ARROW_COLOUR:    colourmaps[1].update_scaling (1, 0); break;
             default: break;
           } break;
+        case ShiftMask | Left:
+          switch(arrow_mode) {
+            case ARROW_SLICEVOL:  step_axis (high_axis, -1); break;
+            case ARROW_CROSSHAIR: focus[x_axis] += 10; break;
+            case ARROW_COLOUR:    colourmaps[1].update_scaling (-10, 0); break;
+            default: break;
+          } break;
+        case ShiftMask | Right:
+          switch(arrow_mode) {
+            case ARROW_SLICEVOL:  step_axis (high_axis, +1); break;
+            case ARROW_CROSSHAIR: focus[x_axis] -= 10; break;
+            case ARROW_COLOUR:    colourmaps[1].update_scaling (10, 0); break;
+            default: break;
+          } break;
+        case '[': step_axis (high_axis, -1); break;
+        case ']': step_axis (high_axis, +1); break;
         case 'f': crosshair = !crosshair; break;
-        case 'v': if (image.ndim() > 3) {vol_axis = (vol_axis - 2) % (image.ndim() - 3) + 3; } break;
+        case 'v': if (image.ndim() > 4) { high_axis = (high_axis - 3) % (image.ndim() - 4) + 4; } break;
         case 'a': slice_axis = 2; if (!orthoview) std::cout << ClearScreen; break;
         case 's': slice_axis = 0; if (!orthoview) std::cout << ClearScreen; break;
         case 'c': slice_axis = 1; if (!orthoview) std::cout << ClearScreen; break;
@@ -904,7 +944,7 @@ void run ()
     if (psum > 1) throw Exception("Projection axes options are mutually exclusive.");
   }
   orthoview = psum == 0;
-  vol_axis = image.ndim() > 3 ? 3 : -1;
+  high_axis = image.ndim() > 4 ? 4 : -1;
   set_axes();
   for (int a = 0; a < 3; ++a)
     focus[a] = std::round (image.size(a)/2.0);

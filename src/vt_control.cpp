@@ -139,7 +139,8 @@ namespace MR {
 
       // ignore initial question mark if encountered. Not sure whether this is
       // the right thing to do...
-      if (c == '?')
+      bool has_question = (c == '?');
+      if (has_question)
         c = next();
 
       std::string buf;
@@ -164,7 +165,20 @@ namespace MR {
         else {
           if (buf.size())
             param.push_back (to<int>(buf));
-          return callback (CSImask | c, param);
+          int event = CSImask | c;
+          if (!has_question) {
+            if (c >= 'A' && c <= 'D' && param.size() == 2 && (param[0] == 0 || param[0] == 1) && param[1] >= 2 && param[1] <= 16) {
+              const int mod = param[1] - 1;
+              if (mod & 0x01) event |= ShiftMask;
+              if (mod & 0x02) event |= AltMask;
+              if (mod & 0x04) event |= CtrlMask;
+            }
+            else if (c >= 'a' && c <= 'd' && param.empty()) {
+              // rxvt/urxvt Shift+Arrow encoding: ESC [ a/b/c/d
+              event = ShiftMask | CSImask | (c - 'a' + 'A');
+            }
+          }
+          return callback (event, param);
         }
         c = next();
       }
