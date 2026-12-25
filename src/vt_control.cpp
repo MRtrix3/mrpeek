@@ -167,11 +167,25 @@ namespace MR {
 
     int cell_width ()
     {
+#ifndef MRTRIX_WINDOWS
+      if (term_cell_width <= 0) {
+        struct winsize ws;
+        if (ioctl (STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 0 && ws.ws_xpixel > 0)
+          term_cell_width = std::round (double(ws.ws_xpixel) / ws.ws_col);
+      }
+#endif
       return term_cell_width;
     }
 
     int cell_height ()
     {
+#ifndef MRTRIX_WINDOWS
+      if (term_cell_height <= 0) {
+        struct winsize ws;
+        if (ioctl (STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_row > 0 && ws.ws_ypixel > 0)
+          term_cell_height = std::round (double(ws.ws_ypixel) / ws.ws_row);
+      }
+#endif
       return term_cell_height;
     }
 

@@ -22,6 +22,8 @@ using namespace VT;
 #define STATIC_CMAP { {0,0,0}, { 50,50,0 }, {50,50,50}, {100,100,100} }
 
 #define COLOURBAR_WIDTH 10
+#define DEFAULT_TERMINAL_COLS 80
+#define DEFAULT_CELL_WIDTH 8
 
 vector<std::string> colourmap_choices_std;
 vector<const char*> colourmap_choices_cstr;
@@ -1102,6 +1104,24 @@ class CallBack : public EventLoop::CallBack
 
 
 
+value_type compute_zoom (const ImageType& image, value_type zoom_factor)
+{
+  const int cw = cell_width() > 0 ? cell_width() : DEFAULT_CELL_WIDTH;
+  const int sixel_x0 = show_text ? cw : 0;
+  const int avail_px = std::max (1, DEFAULT_TERMINAL_COLS * cw - sixel_x0 - 2 * COLOURBAR_WIDTH);
+
+  default_type total_mm = 0.0;
+  if (orthoview)
+    total_mm = image.size(1) * image.spacing(1) + 2.0 * image.size(0) * image.spacing(0);
+  else
+    total_mm = image.size(x_axis) * image.spacing(x_axis);
+
+  const value_type z = zoom_factor * value_type (avail_px / total_mm);
+  DEBUG ("computed zoom: " + str(z) + " px/mm (factor=" + str(zoom_factor) +
+      ", target_width=" + str(avail_px) + " px, cell_width=" + str(cw) + " px, extent=" + str(total_mm) + " mm)");
+  return z;
+}
+
 void run ()
 {
   auto image = Image<value_type>::open (argument[0]);
@@ -1165,18 +1185,18 @@ void run ()
   if (get_options ("nocrosshairs").size())
     crosshair = false;
 
-  //CONF option: MRPeekScaleImage
-  zoom = get_option_value ("zoom", MR::File::Config::get_float ("MRPeekZoom", zoom));
-  if (zoom <= 0)
+  //CONF option: MRPeekZoom
+  const value_type zoom_factor = get_option_value ("zoom", MR::File::Config::get_float ("MRPeekZoom", 1.0f));
+  if (zoom_factor <= 0)
     throw Exception ("zoom value needs to be positive");
-  INFO("zoom: " + str(zoom));
-  zoom /= std::min (std::min (image.spacing(0), image.spacing(1)), image.spacing(2));
 
   colorbar = show_text = !get_options ("notext").size();
   show_image = !get_options ("noimage").size();
 
 #ifdef MRTRIX_WINDOWS
   interactive = false;
+  zoom = compute_zoom (image, zoom_factor);
+  INFO ("zoom: " + str(zoom));
   std::cout << display (image, colourmaps) << "\n";
 #else
   interactive = isatty (STDOUT_FILENO);
@@ -1184,6 +1204,8 @@ void run ()
     interactive = false;
 
   if (!interactive) {
+    zoom = compute_zoom (image, zoom_factor);
+    INFO ("zoom: " + str(zoom));
     std::cout << display (image, colourmaps) << "\n";
     return;
   }
@@ -1194,6 +1216,8 @@ void run ()
     // start loop
     enter_raw_mode();
     Sixel::init();
+    zoom = compute_zoom (image, zoom_factor);
+    INFO ("zoom: " + str(zoom));
     std::cout << ClearScreen;
 
     CallBack callback (image);
