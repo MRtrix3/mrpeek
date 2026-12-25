@@ -30,7 +30,7 @@ using namespace VT;
 vector<std::string> colourmap_choices_std;
 vector<const char*> colourmap_choices_cstr;
 
-enum ArrowMode { ARROW_SLICEVOL, ARROW_COLOUR, ARROW_CROSSHAIR, N_ARROW_MODES };
+enum ArrowMode { ARROW_SLICEVOL, ARROW_COLOUR, ARROW_CROSSHAIR, ARROW_OVERLAY_COLOUR, N_ARROW_MODES };
 enum LogDisplayMode { LOG_OFF, LOG_LATEST, LOG_TAIL };
 
 
@@ -133,7 +133,45 @@ void usage ()
             "do not render crosshairs at the focus")
 
   + Option ("noimage",
-            "do not render the main image");
+            "do not render the main image")
+
+  + OptionGroup ("Overlay options")
+
+  + Option ("overlay.load",
+            "load the specified image as an overlay").allow_multiple()
+  +   Argument ("image").type_image_in()
+
+  + Option ("overlay.colourmap",
+            "the colourmap to apply to the overlay; choices are: " + join(colourmap_choices_std, ",") +
+            ". Default is hot.").allow_multiple()
+  +   Argument ("name").type_choice (colourmap_choices_cstr.data())
+
+  + Option ("overlay.range",
+            "specify intensity range of the overlay").allow_multiple()
+  +   Argument ("min").type_float()
+  +   Argument ("max").type_float()
+
+  + Option ("overlay.threshold_min",
+            "set the lower threshold value of the overlay").allow_multiple()
+  +   Argument ("value").type_float()
+
+  + Option ("overlay.threshold_max",
+            "set the upper threshold value of the overlay").allow_multiple()
+  +   Argument ("value").type_float()
+
+  + Option ("overlay.no_threshold_min",
+            "disable the lower threshold for the overlay").allow_multiple()
+
+  + Option ("overlay.no_threshold_max",
+            "disable the upper threshold for the overlay").allow_multiple()
+
+  + Option ("overlay.levels",
+            "number of intensity levels in the overlay colourmap. Default is 32.").allow_multiple()
+  +   Argument ("number").type_integer (2)
+
+  + Option ("overlay.interpolation",
+            "enable or disable linear interpolation for the overlay").allow_multiple()
+  +   Argument ("value").type_bool();
 }
 
 
@@ -164,20 +202,59 @@ struct ImageEntry {
   }
 };
 
+struct Overlay {
+  ImageType image;
+  Sixel::CMap cmap;
+  value_type thresh_min;
+  value_type thresh_max;
+  bool visible;
+  bool interpolate;
+
+  Overlay (ImageType&& img, int cmap_ID, int num_levels, bool interp) :
+    image (std::move (img)),
+    cmap (cmap_ID, 0, num_levels),
+    thresh_min (NaN),
+    thresh_max (NaN),
+    visible (true),
+    interpolate (interp) { }
+
+  bool passes_threshold (value_type val) const {
+    if (!std::isfinite (val))
+      return false;
+    if (std::isfinite (thresh_min) && val < thresh_min)
+      return false;
+    if (std::isfinite (thresh_max) && val > thresh_max)
+      return false;
+    return true;
+  }
+};
+
 // Global variables to hold slide dislay parameters:
 // These will need to be moved into a struct/class eventually...
-int levels = 32, default_colourmap_ID = 0;
+int levels = 32, default_colourmap_ID = 0, default_overlay_cmap_ID = 1;
 int x_axis, y_axis, slice_axis = 2, plot_axis = slice_axis, high_axis = -1;
 value_type pmin = DEFAULT_PMIN, pmax = DEFAULT_PMAX, zoom = 1.0, zoom_factor = 1.0;
 bool crosshair = true, colorbar = true, orthoview = true, interactive = true;
 bool do_plot = false, show_image = true, interpolate = false, show_text = true;
+bool overlay_prefix = false;
 vector<int> focus (3, 0);  // relative to original image grid
 ArrowMode x_arrow_mode = ARROW_SLICEVOL, arrow_mode = x_arrow_mode;
 LogDisplayMode log_mode = LOG_LATEST;
-int last_image_height = 0, last_plot_height = 0, last_display_rows = 0;
+int last_image_width = 0, last_image_height = 0, last_plot_height = 0, last_display_rows = 0;
 vector<ImageEntry> images;
 size_t current_image_idx = 0;
+vector<Overlay> overlays;
+size_t active_overlay_idx = 0;
 Sixel::ColourMaps plot_cmaps;
+
+int find_colourmap_id (const std::string& name)
+{
+  const std::string lower = lowercase (name);
+  for (size_t i = 0; i < colourmap_choices_std.size(); ++i)
+    if (colourmap_choices_std[i] == lower)
+      return int (i);
+  return 0;
+}
 
 
 inline std::string move_down (int n) {
@@ -321,6 +398,212 @@ void autoscale (ImageType& image, Sixel::CMap& cmap)
   value_type vmax = percentile(currentslice, pmax);
   cmap.set_scaling_min_max (vmin, vmax);
   INFO("reset intensity range to " + str(vmin) + " - " +str(vmax));
+}
+
+
+
+
+
+
+void autoscale_overlay (Overlay& ovl)
+{
+  const size_t nvox = size_t (ovl.image.size(0)) * size_t (ovl.image.size(1)) * size_t (ovl.image.size(2));
+  const size_t step = std::max<size_t> (1, nvox / 200000);
+
+  // Save current 3D indices (preserving axis 3+ volume indices):
+  ssize_t saved[3] = { ovl.image.index(0), ovl.image.index(1), ovl.image.index(2) };
+
+  vector<value_type> passing;
+  vector<value_type> all_finite;
+  size_t idx = 0;
+  for (auto l = Loop (0, 3) (ovl.image); l; ++l, ++idx) {
+    if (idx % step != 0)
+      continue;
+    const value_type val = ovl.image.value();
+    if (std::isfinite (val)) {
+      all_finite.push_back (val);
+      if (ovl.passes_threshold (val))
+        passing.push_back (val);
+    }
+  }
+  for (int d = 0; d < 3; ++d)
+    ovl.image.index(d) = saved[d];
+
+  vector<value_type>& samples = passing.size() ? passing : all_finite;
+  if (samples.empty()) {
+    ovl.cmap.set_scaling_min_max (0.0f, 1.0f);
+    return;
+  }
+
+  value_type vmin = percentile (samples, pmin);
+  value_type vmax = percentile (samples, pmax);
+  if (vmax <= vmin) {
+    auto mm = std::minmax_element (samples.begin(), samples.end());
+    vmin = *mm.first;
+    vmax = *mm.second;
+  }
+  if (vmax <= vmin) {
+    vmin = (vmin > 0.0f) ? 0.0f : vmin - 0.5f;
+    vmax = (vmax > vmin) ? vmax : vmin + 1.0f;
+  }
+  ovl.cmap.set_scaling_min_max (vmin, vmax);
+  INFO ("reset overlay \"" + Path::basename (ovl.image.name()) + "\" intensity range to " + str(vmin) + " - " + str(vmax));
+}
+
+
+
+
+
+
+Sixel::ColourMaps build_frame_cmaps (const Sixel::CMap& main_cmap, vector<int>& ovl_cmap_idx)
+{
+  ovl_cmap_idx.assign (overlays.size(), -1);
+
+  // STATIC_CMAP occupies indices 0..4 (next_index = 5), leaving 251 registers (5..255):
+  constexpr int max_avail = 251;
+  int total_req = main_cmap.levels() + 1;
+  int n_vis = 0;
+  for (const auto& ovl : overlays) {
+    if (ovl.visible) {
+      total_req += ovl.cmap.levels() + 1;
+      ++n_vis;
+    }
+  }
+
+  const float scale = (total_req > max_avail && total_req > (1 + n_vis))
+    ? float (max_avail - (1 + n_vis)) / float (total_req - (1 + n_vis))
+    : 1.0f;
+
+  Sixel::ColourMaps frame_cmaps;
+  frame_cmaps.add (STATIC_CMAP);
+
+  auto add_capped = [&] (Sixel::CMap c) -> int {
+    if (scale < 1.0f)
+      c.set_levels (std::max (2, int (std::floor (c.levels() * scale))));
+    const int remaining = 255 - (frame_cmaps.maximum() + 1);
+    if (remaining < 1)
+      return -1;
+    if (c.levels() > remaining)
+      c.set_levels (remaining);
+    const int pos = frame_cmaps.size();
+    frame_cmaps.add (c);
+    return pos;
+  };
+
+  add_capped (main_cmap);
+  for (size_t i = 0; i < overlays.size(); ++i) {
+    if (overlays[i].visible)
+      ovl_cmap_idx[i] = add_capped (overlays[i].cmap);
+  }
+  return frame_cmaps;
+}
+
+
+
+
+
+
+template <class InterpType>
+void render_overlay_slice (InterpType& ovl_regrid, const Overlay& ovl, const Sixel::ViewPort& view, const Sixel::CMap& cmap)
+{
+  const int x_dim = ovl_regrid.size (x_axis);
+  const int y_dim = ovl_regrid.size (y_axis);
+
+  ovl_regrid.index (slice_axis) = focus[slice_axis];
+  for (int y = 0; y < y_dim; ++y) {
+    ovl_regrid.index (y_axis) = y_dim - 1 - y;
+    for (int x = 0; x < x_dim; ++x) {
+      ovl_regrid.index (x_axis) = x_dim - 1 - x;
+      const value_type val = ovl_regrid.value();
+      if (ovl.passes_threshold (val))
+        view (x, y) = cmap (val);
+    }
+  }
+}
+
+
+
+
+
+
+void display_overlays (Reslicer& regrid, const Sixel::ViewPort& view, const Sixel::ColourMaps& cmaps, const vector<int>& ovl_cmap_idx)
+{
+  static const vector<uint32_t> no_oversample = { 1, 1, 1 };
+  for (size_t i = 0; i < overlays.size(); ++i) {
+    if (ovl_cmap_idx[i] < 0)
+      continue;
+    auto& ovl = overlays[i];
+    const auto& cmap = cmaps[ovl_cmap_idx[i]];
+    if (ovl.interpolate) {
+      Adapter::Reslice<Interp::Linear, ImageType> ovl_regrid (ovl.image, regrid, Adapter::NoTransform, no_oversample, NaN);
+      render_overlay_slice (ovl_regrid, ovl, view, cmap);
+    }
+    else {
+      Adapter::Reslice<Interp::Nearest, ImageType> ovl_regrid (ovl.image, regrid, Adapter::NoTransform, no_oversample, NaN);
+      render_overlay_slice (ovl_regrid, ovl, view, cmap);
+    }
+  }
+}
+
+
+
+
+
+
+value_type sample_overlay_at_focus (const ImageType& main_img, Overlay& ovl)
+{
+  const Eigen::Vector3d scanner = Transform (main_img).voxel2scanner * Eigen::Vector3d (focus[0], focus[1], focus[2]);
+  if (ovl.interpolate) {
+    Interp::Linear<ImageType> interp (ovl.image, NaN);
+    if (interp.scanner (scanner))
+      return interp.value();
+  }
+  else {
+    Interp::Nearest<ImageType> interp (ovl.image, NaN);
+    if (interp.scanner (scanner))
+      return interp.value();
+  }
+  return NaN;
+}
+
+
+
+
+
+
+std::string show_overlay_status (const ImageType& main_img)
+{
+  if (overlays.empty())
+    return "";
+  auto& ovl = overlays[active_overlay_idx];
+  const value_type val = sample_overlay_at_focus (main_img, ovl);
+
+  std::string out = ClearLine;
+  out += "overlay";
+  if (overlays.size() > 1)
+    out += " [" + str (active_overlay_idx + 1) + "/" + str (overlays.size()) + "]";
+  out += ": " + Path::basename (ovl.image.name());
+  if (!ovl.visible)
+    out += " (hidden)";
+  if (ovl.image.ndim() > 3)
+    out += " | vol: " + str (ovl.image.index (3));
+  out += " | val: " + (std::isfinite (val) ? str (val, 4) : std::string ("-"));
+  out += " | range: ";
+  if (arrow_mode == ARROW_OVERLAY_COLOUR)
+    out += TextForegroundYellow;
+  if (ovl.cmap.scaling_set())
+    out += "[" + str (ovl.cmap.min(), 4) + ", " + str (ovl.cmap.max(), 4) + "]";
+  else
+    out += "auto";
+  out += TextReset;
+  if (std::isfinite (ovl.thresh_min) || std::isfinite (ovl.thresh_max)) {
+    out += " | thresh: ["
+      + (std::isfinite (ovl.thresh_min) ? str (ovl.thresh_min, 4) : std::string ("-"))
+      + ", "
+      + (std::isfinite (ovl.thresh_max) ? str (ovl.thresh_max, 4) : std::string ("-"))
+      + "]";
+  }
+  return out;
 }
 
 
@@ -527,9 +810,13 @@ struct PanelRect {
 };
 vector<PanelRect> panels;
 
-std::string display_image (ImageType& image, const Sixel::ColourMaps& cmaps, int colourbar_offset)
+std::string display_image (ImageType& image, const Sixel::ColourMaps& cmaps, const vector<int>& ovl_cmap_idx, int colourbar_offset)
 {
   const auto& cmap = cmaps[1];
+  const int active_ovl_cmap = (!overlays.empty() && active_overlay_idx < ovl_cmap_idx.size())
+    ? ovl_cmap_idx[active_overlay_idx] : -1;
+  const int right_cbar_offset = (colorbar && active_ovl_cmap >= 0) ? 2 * COLOURBAR_WIDTH : 0;
+
   std::string out;
   panels.clear();
   if (orthoview) {
@@ -543,11 +830,15 @@ std::string display_image (ImageType& image, const Sixel::ColourMaps& cmaps, int
 
     // set up canvas:
     const int panel_y_dim = std::max(regrid[0].size(2), regrid[2].size(1));
+    const int img_total_x = regrid[0].size(1) + regrid[1].size(0) + regrid[2].size(0);
+    last_image_width = colourbar_offset + img_total_x + right_cbar_offset;
     last_image_height = panel_y_dim;
-    Sixel::Encoder encoder (colourbar_offset + regrid[0].size(1)+regrid[1].size(0)+regrid[2].size(0),
-        panel_y_dim, cmaps);
+    Sixel::Encoder encoder (last_image_width, panel_y_dim, cmaps);
 
     if (colorbar) draw_colourbar (encoder.viewport (0, 0, COLOURBAR_WIDTH), cmap);
+    if (right_cbar_offset)
+      draw_colourbar (encoder.viewport (colourbar_offset + img_total_x + COLOURBAR_WIDTH, 0, COLOURBAR_WIDTH),
+          cmaps[active_ovl_cmap]);
 
 
     int x_pos = colourbar_offset;
@@ -559,7 +850,9 @@ std::string display_image (ImageType& image, const Sixel::ColourMaps& cmaps, int
       const int dy = (panel_y_dim - y_dim) / 2;
       panels.push_back ({ slice_axis, x_axis, y_axis, x_pos, 0, x_dim, panel_y_dim, dy, x_dim, y_dim });
       auto view = encoder.viewport (x_pos, 0, regrid[slice_axis].size (x_axis), panel_y_dim);
-      display_slice (image, regrid[slice_axis], view.viewport (0, dy), cmap);
+      auto slice_view = view.viewport (0, dy);
+      display_slice (image, regrid[slice_axis], slice_view, cmap);
+      display_overlays (regrid[slice_axis], slice_view, cmaps, ovl_cmap_idx);
 
       if (crosshair) {
         int x = std::round(x_dim - image.spacing(x_axis) * (focus[x_axis] + 0.5) * zoom);
@@ -584,15 +877,20 @@ std::string display_image (ImageType& image, const Sixel::ColourMaps& cmaps, int
     auto regrid = get_regridder (image, slice_axis);
     const int x_dim = regrid.size (x_axis);
     const int y_dim = regrid.size (y_axis);
+    last_image_width = colourbar_offset + x_dim + right_cbar_offset;
     last_image_height = y_dim;
 
     panels.push_back ({ slice_axis, x_axis, y_axis, colourbar_offset, 0, x_dim, y_dim, 0, x_dim, y_dim });
 
-    Sixel::Encoder encoder (colourbar_offset+x_dim, y_dim, cmaps);
+    Sixel::Encoder encoder (last_image_width, y_dim, cmaps);
     if (colorbar) draw_colourbar (encoder.viewport (0, 0, COLOURBAR_WIDTH), cmap);
+    if (right_cbar_offset)
+      draw_colourbar (encoder.viewport (colourbar_offset + x_dim + COLOURBAR_WIDTH, 0, COLOURBAR_WIDTH),
+          cmaps[active_ovl_cmap]);
 
-    auto view = encoder.viewport(colourbar_offset, 0);
+    auto view = encoder.viewport(colourbar_offset, 0, x_dim, y_dim);
     display_slice (image, regrid, view, cmap);
+    display_overlays (regrid, view, cmaps, ovl_cmap_idx);
 
     if (crosshair) {
       int x = std::round(x_dim - image.spacing(x_axis) * (focus[x_axis] + 0.5) * zoom);
@@ -631,6 +929,31 @@ std::string display (ImageType& image, Sixel::ColourMaps& colourmaps)
 
     if (!cmap.scaling_set())
       autoscale (image, cmap);
+    for (auto& ovl : overlays)
+      if (ovl.visible && !ovl.cmap.scaling_set())
+        autoscale_overlay (ovl);
+
+    vector<int> ovl_cmap_idx;
+    auto frame_cmaps = build_frame_cmaps (cmap, ovl_cmap_idx);
+    const std::string img_str = display_image (image, frame_cmaps, ovl_cmap_idx, 2*COLOURBAR_WIDTH);
+
+    const bool show_ovl_cbar_labels = show_text && colorbar && !overlays.empty()
+      && active_overlay_idx < ovl_cmap_idx.size() && ovl_cmap_idx[active_overlay_idx] >= 0;
+
+    int ovl_col_end = 0;
+    std::string ovl_max_str, ovl_min_str;
+    if (show_ovl_cbar_labels) {
+      const auto& ovl_cmap = overlays[active_overlay_idx].cmap;
+      ovl_max_str = str (ovl_cmap.max(), 4);
+      ovl_min_str = str (ovl_cmap.min(), 4);
+      const int cw = cell_width() > 0 ? cell_width() : DEFAULT_CELL_WIDTH;
+      const int right_px = cw + last_image_width; // col 2 offset (1*cw) + canvas width
+      ovl_col_end = (right_px + cw - 1) / cw;
+      const int cols = interactive ? term_cols() : 0;
+      if (cols > 1 && ovl_col_end > cols - 1)
+        ovl_col_end = cols - 1;
+    }
+
     if (show_text) {
       out += ClearLine;
       const std::string max_str = str (cmap.max(), 4);
@@ -644,31 +967,65 @@ std::string display (ImageType& image, Sixel::ColourMaps& colourmaps)
       title += Path::basename (image.name());
 
       const int cols = interactive ? term_cols() : 0;
-      const int max_cols = cols > 1 ? cols - 1 : 0;
-      const size_t prefix_len = max_str.size() + 3;
-      if (max_cols > 0 && prefix_len + title.size() > size_t (max_cols)) {
-        const size_t avail = size_t (max_cols) > prefix_len ? size_t (max_cols) - prefix_len : 0;
-        if (avail > 3)
-          title = title.substr (0, avail - 3) + "...";
-        else
-          title = title.substr (0, avail);
+      int max_title_end = cols > 1 ? cols - 1 : 0;
+      int ovl_max_col = 0;
+      if (show_ovl_cbar_labels) {
+        ovl_max_col = std::max (int (max_str.size()) + 3, ovl_col_end - int (ovl_max_str.size()) + 1);
+        max_title_end = (max_title_end > 0) ? std::min (max_title_end, ovl_max_col - 3) : (ovl_max_col - 3);
       }
-      if (!title.empty())
+
+      const int title_start = int (max_str.size()) + 4; // 1-based col after max_str + "   "
+      if (max_title_end > 0) {
+        const int avail = max_title_end - title_start + 1;
+        if (avail <= 0)
+          title.clear();
+        else if (int (title.size()) > avail)
+          title = (avail > 3) ? (title.substr (0, avail - 3) + "...") : title.substr (0, avail);
+      }
+      int cur_col = int (max_str.size()) + 1;
+      if (!title.empty()) {
         out += "   " + title;
+        cur_col += 3 + int (title.size());
+      }
+
+      if (show_ovl_cbar_labels) {
+        if (interactive)
+          out += position_cursor_at_col (ovl_max_col);
+        else
+          out += std::string (std::max (1, ovl_max_col - cur_col), ' ');
+        if (arrow_mode == ARROW_OVERLAY_COLOUR)
+          out += TextForegroundYellow;
+        out += ovl_max_str + TextReset;
+      }
 
       out += move_down(1) + position_cursor_at_col (2);
     }
 
-    out += display_image (image, colourmaps, 2*COLOURBAR_WIDTH) + CarriageReturn + ClearLine;
+    out += img_str + CarriageReturn + ClearLine;
 
     if (show_text) {
+      const std::string min_str = str (cmap.min(), 4);
       if (arrow_mode == ARROW_COLOUR)
         out += TextForegroundYellow;
-      out += str(cmap.min(), 4) + TextReset + move_down(1) + CarriageReturn;
+      out += min_str + TextReset;
+
+      if (show_ovl_cbar_labels) {
+        const int ovl_min_col = std::max (int (min_str.size()) + 2, ovl_col_end - int (ovl_min_str.size()) + 1);
+        if (interactive)
+          out += position_cursor_at_col (ovl_min_col);
+        else
+          out += std::string (std::max (1, ovl_min_col - int (min_str.size()) - 1), ' ');
+        if (arrow_mode == ARROW_OVERLAY_COLOUR)
+          out += TextForegroundYellow;
+        out += ovl_min_str + TextReset;
+      }
+
+      out += move_down(1) + CarriageReturn;
     }
   }
   else {
     panels.clear();
+    last_image_width = 0;
     last_image_height = 0;
   }
 
@@ -687,6 +1044,13 @@ std::string display (ImageType& image, Sixel::ColourMaps& colourmaps)
 
   if (interactive && show_text)
     out += std::string(" | help: ") + TextUnderscore + "?" + TextReset;
+  if (show_text && !overlays.empty())
+    out += move_down (1) + CarriageReturn + show_overlay_status (image);
+  if (interactive && overlay_prefix) {
+    out += move_down (1) + CarriageReturn + ClearLine + std::string (TextForegroundCyan)
+      + "overlay: [o]pen [w]close [v]is [Tab]next [1-9]cmap [r]ange [b]right [t/T]thresh [i]nterp [l]evels [a]uto [[/]]vol [Esc]"
+      + TextReset;
+  }
   if (do_plot)
     out += plot (image, plot_axis);
 
@@ -698,6 +1062,8 @@ std::string display (ImageType& image, Sixel::ColourMaps& colourmaps)
       used_rows += (last_image_height + ch - 1) / ch + 1;
     }
     if (show_text) used_rows += 1;
+    if (show_text && !overlays.empty()) used_rows += 1;
+    if (overlay_prefix) used_rows += 1;
     if (do_plot)
       used_rows += 2 + (show_text ? 2 : 0) + (last_plot_height + ch - 1) / ch + 1;
 
@@ -759,10 +1125,10 @@ void show_help ()
     + key ("Shift+left/right, [/]", "previous/next higher dimension (axis 4+)")
     + key ("g / G", "go to volume (axis 3) / higher dimension (axis 4+)")
     + key ("a / s / c", "axial / sagittal / coronal projection")
-    + key ("o", "toggle orthoview")
+    + key ("v", "toggle orthoview")
     + key ("m", "toggle image display")
     + key ("t", "toggle text overlay")
-    + key ("v", "choose higher dimension (axis 4+)")
+    + key ("d", "choose higher dimension (axis 4+)")
     + key ("- / +", "zoom out / in")
     + key ("x / <space>", "toggle arrow key crosshairs control")
     + key ("b", "toggle arrow key brightness control")
@@ -778,6 +1144,8 @@ void show_help ()
     + key ("p", "intensity plot along specified axis")
     + key ("Tab / Shift+Tab", "next / previous image")
     + key ("Ctrl-O / Ctrl-W", "open / close image")
+    + key ("o <key>", "overlay prefix: o=open, w=close, v=vis, Tab=next, 1-9=cmap,")
+    + key ("", "  r=range, b=brightness, t/T=min/max thresh, i=interp, l=levels, a=auto, [/]=vol")
     + move_cursor(Down,1)
     + key ("q / Q / Crtl-C", "exit mrpeek")
     + move_cursor(Down,1)
@@ -855,7 +1223,7 @@ bool query_int (const std::string& prompt,
 
 
 
-bool query_string (const std::string& prompt, std::string& value, bool complete_path = false)
+bool query_string (const std::string& prompt, std::string& value, bool complete_path = false, bool allow_empty = false)
 {
   std::cout << CursorOn << CarriageReturn << ClearLine << prompt << ClearToEndOfScreen;
   std::cout.flush();
@@ -1099,10 +1467,93 @@ bool query_string (const std::string& prompt, std::string& value, bool complete_
   std::cout << CursorOff << ClearToEndOfScreen;
   std::cout.flush();
 
-  if (callback.cancelled || callback.response.empty())
+  if (callback.cancelled || (!allow_empty && callback.response.empty()))
     return false;
   value = callback.response;
   return true;
+}
+
+
+
+
+
+
+std::string clean_filename_input (std::string filename)
+{
+  filename = strip (filename);
+  if (filename.size() >= 2 &&
+      ((filename.front() == '"' && filename.back() == '"') ||
+       (filename.front() == '\'' && filename.back() == '\'')))
+    filename = filename.substr (1, filename.size() - 2);
+  if (filename == "~" || (filename.size() >= 2 && filename[0] == '~' && filename[1] == '/')) {
+    try { filename = Path::home() + filename.substr (1); }
+    catch (...) { }
+  }
+  return filename;
+}
+
+
+
+
+
+
+bool query_float (const std::string& prompt, value_type& value, bool& cleared)
+{
+  std::string s;
+  cleared = false;
+  if (!query_string (prompt, s, false, true))
+    return false;
+  s = strip (s);
+  if (s.empty()) {
+    cleared = true;
+    return true;
+  }
+  try {
+    value = to<value_type> (s);
+    return std::isfinite (value);
+  }
+  catch (Exception& E) {
+    WARN ("invalid floating-point value: \"" + s + "\"");
+    return false;
+  }
+}
+
+
+
+
+
+
+bool query_range (const std::string& prompt, value_type& vmin, value_type& vmax, bool& cleared)
+{
+  std::string s;
+  cleared = false;
+  if (!query_string (prompt, s, false, true))
+    return false;
+  s = strip (s);
+  if (s.empty()) {
+    cleared = true;
+    return true;
+  }
+  const auto tokens = split (s, " ,", true);
+  if (tokens.size() != 2) {
+    WARN ("expected two values 'min max' (or empty to autoscale)");
+    return false;
+  }
+  try {
+    const value_type a = to<value_type> (tokens[0]);
+    const value_type b = to<value_type> (tokens[1]);
+    if (!std::isfinite (a) || !std::isfinite (b) || b <= a) {
+      WARN ("invalid range: min must be less than max");
+      return false;
+    }
+    vmin = a;
+    vmax = b;
+    return true;
+  }
+  catch (Exception& E) {
+    WARN ("invalid range values: \"" + s + "\"");
+    return false;
+  }
 }
 
 
@@ -1114,7 +1565,11 @@ value_type compute_zoom (const ImageType& image, value_type factor)
 {
   const int cw = cell_width() > 0 ? cell_width() : DEFAULT_CELL_WIDTH;
   const int sixel_x0 = show_text ? cw : 0;
-  const int avail_px = std::max (1, DEFAULT_TERMINAL_COLS * cw - sixel_x0 - 2 * COLOURBAR_WIDTH);
+  bool has_visible_overlay = false;
+  for (const auto& ovl : overlays)
+    if (ovl.visible) { has_visible_overlay = true; break; }
+  const int right_cbar = (colorbar && has_visible_overlay) ? 2 * COLOURBAR_WIDTH : 0;
+  const int avail_px = std::max (1, DEFAULT_TERMINAL_COLS * cw - sixel_x0 - 2 * COLOURBAR_WIDTH - right_cbar);
 
   default_type total_mm = 0.0;
   if (orthoview)
@@ -1304,17 +1759,19 @@ class CallBack : public EventLoop::CallBack
               need_update = true;
             }
             break;
-          case MouseMoveRight:
+          case MouseMoveRight: {
+            auto& target_cmap = (arrow_mode == ARROW_OVERLAY_COLOUR && !overlays.empty())
+              ? overlays[active_overlay_idx].cmap : colourmaps[1];
             if (mouse_mode() == MouseModeSGRPixel) {
               const float cw = cell_width() > 0 ? float(cell_width()) : 10.0f;
               const float ch = cell_height() > 0 ? float(cell_height()) : 20.0f;
-              colourmaps[1].update_scaling ((x - xp) / cw, (y - yp) / ch);
+              target_cmap.update_scaling ((x - xp) / cw, (y - yp) / ch);
             }
             else {
-              colourmaps[1].update_scaling (x-xp, y-yp);
+              target_cmap.update_scaling (x-xp, y-yp);
             }
             need_update = true;
-            break;
+          } break;
           case MouseRelease:
             drag_panel = -1;
             break;
@@ -1328,6 +1785,142 @@ class CallBack : public EventLoop::CallBack
       }
 
       need_update = true;
+
+      if (overlay_prefix) {
+        overlay_prefix = false;
+        auto require_overlay = [&] () -> Overlay* {
+          if (overlays.empty()) {
+            WARN ("no overlay loaded (use 'o o' to open an overlay)");
+            return nullptr;
+          }
+          return &overlays[active_overlay_idx];
+        };
+
+        switch (event) {
+          case Escape:
+            break;
+          case 'o':
+          case Ctrl ('o'): {
+            std::string filename;
+            if (query_string ("open overlay: ", filename, true)) {
+              filename = clean_filename_input (filename);
+              try {
+                auto img = Image<value_type>::open (filename);
+                overlays.emplace_back (std::move (img), default_overlay_cmap_ID, levels, interpolate);
+                active_overlay_idx = overlays.size() - 1;
+                std::cout << ClearScreen;
+                INFO ("opened overlay: " + overlays[active_overlay_idx].image.name());
+              }
+              catch (Exception& E) {
+                E.display();
+              }
+            }
+          } break;
+          case 'w':
+          case Ctrl ('w'): {
+            if (auto* ovl = require_overlay()) {
+              const std::string closed_name = ovl->image.name();
+              overlays.erase (overlays.begin() + active_overlay_idx);
+              if (active_overlay_idx >= overlays.size() && !overlays.empty())
+                active_overlay_idx = overlays.size() - 1;
+              if (overlays.empty() && arrow_mode == ARROW_OVERLAY_COLOUR)
+                arrow_mode = x_arrow_mode;
+              std::cout << ClearScreen;
+              INFO ("closed overlay: " + closed_name);
+            }
+          } break;
+          case 'v':
+          case ' ': {
+            if (auto* ovl = require_overlay()) {
+              ovl->visible = !ovl->visible;
+              std::cout << ClearScreen;
+            }
+          } break;
+          case Tab:
+            if (overlays.size() > 1)
+              active_overlay_idx = (active_overlay_idx + 1) % overlays.size();
+            break;
+          case ShiftTab:
+            if (overlays.size() > 1)
+              active_overlay_idx = (active_overlay_idx + overlays.size() - 1) % overlays.size();
+            break;
+          case 'r': {
+            if (auto* ovl = require_overlay()) {
+              value_type vmin = 0, vmax = 0;
+              bool cleared = false;
+              if (query_range ("overlay range (min max, empty=auto): ", vmin, vmax, cleared)) {
+                if (cleared)
+                  ovl->cmap.invalidate_scaling();
+                else
+                  ovl->cmap.set_scaling_min_max (vmin, vmax);
+              }
+            }
+          } break;
+          case 'a': {
+            if (auto* ovl = require_overlay())
+              ovl->cmap.invalidate_scaling();
+          } break;
+          case 'b': {
+            if (require_overlay())
+              arrow_mode = (arrow_mode == ARROW_OVERLAY_COLOUR) ? x_arrow_mode : ARROW_OVERLAY_COLOUR;
+          } break;
+          case 't': {
+            if (auto* ovl = require_overlay()) {
+              value_type v = 0;
+              bool cleared = false;
+              if (query_float ("overlay lower threshold (empty=none): ", v, cleared))
+                ovl->thresh_min = cleared ? NaN : v;
+            }
+          } break;
+          case 'T': {
+            if (auto* ovl = require_overlay()) {
+              value_type v = 0;
+              bool cleared = false;
+              if (query_float ("overlay upper threshold (empty=none): ", v, cleared))
+                ovl->thresh_max = cleared ? NaN : v;
+            }
+          } break;
+          case 'i': {
+            if (auto* ovl = require_overlay())
+              ovl->interpolate = !ovl->interpolate;
+          } break;
+          case 'l': {
+            if (auto* ovl = require_overlay()) {
+              int n = 0;
+              if (query_int ("select overlay colourmap levels: ", n, 1, 250))
+                ovl->cmap.set_levels (n);
+            }
+          } break;
+          case '[': {
+            if (auto* ovl = require_overlay()) {
+              if (ovl->image.ndim() > 3) {
+                ssize_t idx = ovl->image.index(3) - 1;
+                if (idx < 0) idx = ovl->image.size(3) - 1;
+                ovl->image.index(3) = idx;
+              }
+            }
+          } break;
+          case ']': {
+            if (auto* ovl = require_overlay()) {
+              if (ovl->image.ndim() > 3) {
+                ssize_t idx = ovl->image.index(3) + 1;
+                if (idx >= ovl->image.size(3)) idx = 0;
+                ovl->image.index(3) = idx;
+              }
+            }
+          } break;
+          default:
+            if (event >= '1' && event <= '9') {
+              if (auto* ovl = require_overlay()) {
+                const size_t idx = event - '1';
+                if (idx < colourmap_choices_std.size())
+                  ovl->cmap.ID = idx;
+              }
+            }
+            break;
+        }
+        return true;
+      }
 
       auto step_axis = [&] (int axis, int delta) {
         if (axis < 0 || axis >= int(image.ndim()))
@@ -1343,58 +1936,66 @@ class CallBack : public EventLoop::CallBack
       switch (event) {
         case Up:
           switch(arrow_mode) {
-            case ARROW_SLICEVOL:  ++focus[slice_axis];   break;
-            case ARROW_CROSSHAIR: ++focus[y_axis]; break;
-            case ARROW_COLOUR:    colourmaps[1].update_scaling (0, -1); break;
+            case ARROW_SLICEVOL:       ++focus[slice_axis];   break;
+            case ARROW_CROSSHAIR:      ++focus[y_axis]; break;
+            case ARROW_COLOUR:         colourmaps[1].update_scaling (0, -1); break;
+            case ARROW_OVERLAY_COLOUR: if (!overlays.empty()) overlays[active_overlay_idx].cmap.update_scaling (0, -1); break;
             default: break;
           } break;
         case Down:
           switch(arrow_mode) {
-            case ARROW_SLICEVOL:  --focus[slice_axis];   break;
-            case ARROW_CROSSHAIR: --focus[y_axis]; break;
-            case ARROW_COLOUR:    colourmaps[1].update_scaling (0, 1); break;
+            case ARROW_SLICEVOL:       --focus[slice_axis];   break;
+            case ARROW_CROSSHAIR:      --focus[y_axis]; break;
+            case ARROW_COLOUR:         colourmaps[1].update_scaling (0, 1); break;
+            case ARROW_OVERLAY_COLOUR: if (!overlays.empty()) overlays[active_overlay_idx].cmap.update_scaling (0, 1); break;
             default: break;
           } break;
         case ShiftMask | Up:
           switch(arrow_mode) {
-            case ARROW_SLICEVOL:  focus[slice_axis] += 10; break;
-            case ARROW_CROSSHAIR: focus[y_axis] += 10; break;
-            case ARROW_COLOUR:    colourmaps[1].update_scaling (0, -10); break;
+            case ARROW_SLICEVOL:       focus[slice_axis] += 10; break;
+            case ARROW_CROSSHAIR:      focus[y_axis] += 10; break;
+            case ARROW_COLOUR:         colourmaps[1].update_scaling (0, -10); break;
+            case ARROW_OVERLAY_COLOUR: if (!overlays.empty()) overlays[active_overlay_idx].cmap.update_scaling (0, -10); break;
             default: break;
           } break;
         case ShiftMask | Down:
           switch(arrow_mode) {
-            case ARROW_SLICEVOL:  focus[slice_axis] -= 10; break;
-            case ARROW_CROSSHAIR: focus[y_axis] -= 10; break;
-            case ARROW_COLOUR:    colourmaps[1].update_scaling (0, 10); break;
+            case ARROW_SLICEVOL:       focus[slice_axis] -= 10; break;
+            case ARROW_CROSSHAIR:      focus[y_axis] -= 10; break;
+            case ARROW_COLOUR:         colourmaps[1].update_scaling (0, 10); break;
+            case ARROW_OVERLAY_COLOUR: if (!overlays.empty()) overlays[active_overlay_idx].cmap.update_scaling (0, 10); break;
             default: break;
           } break;
         case Left:
           switch(arrow_mode) {
-            case ARROW_SLICEVOL:  step_axis (3, -1); break;
-            case ARROW_CROSSHAIR: ++focus[x_axis]; break;
-            case ARROW_COLOUR:    colourmaps[1].update_scaling (-1, 0); break;
+            case ARROW_SLICEVOL:       step_axis (3, -1); break;
+            case ARROW_CROSSHAIR:      ++focus[x_axis]; break;
+            case ARROW_COLOUR:         colourmaps[1].update_scaling (-1, 0); break;
+            case ARROW_OVERLAY_COLOUR: if (!overlays.empty()) overlays[active_overlay_idx].cmap.update_scaling (-1, 0); break;
             default: break;
           } break;
         case Right:
           switch(arrow_mode) {
-            case ARROW_SLICEVOL:  step_axis (3, +1); break;
-            case ARROW_CROSSHAIR: --focus[x_axis]; break;
-            case ARROW_COLOUR:    colourmaps[1].update_scaling (1, 0); break;
+            case ARROW_SLICEVOL:       step_axis (3, +1); break;
+            case ARROW_CROSSHAIR:      --focus[x_axis]; break;
+            case ARROW_COLOUR:         colourmaps[1].update_scaling (1, 0); break;
+            case ARROW_OVERLAY_COLOUR: if (!overlays.empty()) overlays[active_overlay_idx].cmap.update_scaling (1, 0); break;
             default: break;
           } break;
         case ShiftMask | Left:
           switch(arrow_mode) {
-            case ARROW_SLICEVOL:  step_axis (high_axis, -1); break;
-            case ARROW_CROSSHAIR: focus[x_axis] += 10; break;
-            case ARROW_COLOUR:    colourmaps[1].update_scaling (-10, 0); break;
+            case ARROW_SLICEVOL:       step_axis (high_axis, -1); break;
+            case ARROW_CROSSHAIR:      focus[x_axis] += 10; break;
+            case ARROW_COLOUR:         colourmaps[1].update_scaling (-10, 0); break;
+            case ARROW_OVERLAY_COLOUR: if (!overlays.empty()) overlays[active_overlay_idx].cmap.update_scaling (-10, 0); break;
             default: break;
           } break;
         case ShiftMask | Right:
           switch(arrow_mode) {
-            case ARROW_SLICEVOL:  step_axis (high_axis, +1); break;
-            case ARROW_CROSSHAIR: focus[x_axis] -= 10; break;
-            case ARROW_COLOUR:    colourmaps[1].update_scaling (10, 0); break;
+            case ARROW_SLICEVOL:       step_axis (high_axis, +1); break;
+            case ARROW_CROSSHAIR:      focus[x_axis] -= 10; break;
+            case ARROW_COLOUR:         colourmaps[1].update_scaling (10, 0); break;
+            case ARROW_OVERLAY_COLOUR: if (!overlays.empty()) overlays[active_overlay_idx].cmap.update_scaling (10, 0); break;
             default: break;
           } break;
         case '[': step_axis (high_axis, -1); break;
@@ -1423,11 +2024,12 @@ class CallBack : public EventLoop::CallBack
                           n, 0, image.size(high_axis)-1))
                       image.index(high_axis) = n;
                   } break;
-        case 'v': if (image.ndim() > 4) { high_axis = (high_axis - 3) % (image.ndim() - 4) + 4; } break;
+        case 'd': if (image.ndim() > 4) { high_axis = (high_axis - 3) % (image.ndim() - 4) + 4; } break;
         case 'a': slice_axis = 2; if (!orthoview) std::cout << ClearScreen; break;
         case 's': slice_axis = 0; if (!orthoview) std::cout << ClearScreen; break;
         case 'c': slice_axis = 1; if (!orthoview) std::cout << ClearScreen; break;
-        case 'o': orthoview = !orthoview; std::cout << ClearScreen; break;
+        case 'v': orthoview = !orthoview; std::cout << ClearScreen; break;
+        case 'o': overlay_prefix = true; break;
         case 't': show_text = colorbar = !show_text; std::cout << ClearScreen; break;
         case 'm': show_image = !show_image; std::cout << ClearScreen; break;
         case 'r': focus[x_axis] = std::round (image.size(x_axis)/2); focus[x_axis] = std::round (image.size(x_axis)/2);
@@ -1470,15 +2072,7 @@ class CallBack : public EventLoop::CallBack
         case Ctrl ('o'): {
                            std::string filename;
                            if (query_string ("open image: ", filename, true)) {
-                             filename = strip (filename);
-                             if (filename.size() >= 2 &&
-                                 ((filename.front() == '"' && filename.back() == '"') ||
-                                  (filename.front() == '\'' && filename.back() == '\'')))
-                               filename = filename.substr (1, filename.size() - 2);
-                             if (filename == "~" || (filename.size() >= 2 && filename[0] == '~' && filename[1] == '/')) {
-                               try { filename = Path::home() + filename.substr (1); }
-                               catch (...) { }
-                             }
+                             filename = clean_filename_input (filename);
                              try {
                                auto img = Image<value_type>::open (filename);
                                images.emplace_back (std::move (img), default_colourmap_ID, levels);
@@ -1561,6 +2155,7 @@ void run ()
   set_axes();
 
   default_colourmap_ID = get_option_value ("colourmap", 0);
+  default_overlay_cmap_ID = find_colourmap_id ("hot");
 
   //CONF option: MRPeekColourmapLevels
   //CONF default: 32
@@ -1622,6 +2217,46 @@ void run ()
   interpolate = get_options ("interpolation").size();
   colorbar = show_text = !get_options ("notext").size();
   show_image = !get_options ("noimage").size();
+
+  overlays.clear();
+  active_overlay_idx = 0;
+  for (const auto& o : App::option) {
+    if (o.opt->is ("overlay.load")) {
+      overlays.emplace_back (Image<value_type>::open (o[0]), default_overlay_cmap_ID, levels, interpolate);
+    }
+    else if (o.opt->is ("overlay.colourmap")) {
+      if (overlays.empty()) throw Exception ("-overlay.colourmap must follow -overlay.load");
+      overlays.back().cmap.ID = o[0];
+    }
+    else if (o.opt->is ("overlay.range")) {
+      if (overlays.empty()) throw Exception ("-overlay.range must follow -overlay.load");
+      overlays.back().cmap.set_scaling_min_max (o[0], o[1]);
+    }
+    else if (o.opt->is ("overlay.threshold_min")) {
+      if (overlays.empty()) throw Exception ("-overlay.threshold_min must follow -overlay.load");
+      overlays.back().thresh_min = o[0];
+    }
+    else if (o.opt->is ("overlay.threshold_max")) {
+      if (overlays.empty()) throw Exception ("-overlay.threshold_max must follow -overlay.load");
+      overlays.back().thresh_max = o[0];
+    }
+    else if (o.opt->is ("overlay.no_threshold_min")) {
+      if (overlays.empty()) throw Exception ("-overlay.no_threshold_min must follow -overlay.load");
+      overlays.back().thresh_min = NaN;
+    }
+    else if (o.opt->is ("overlay.no_threshold_max")) {
+      if (overlays.empty()) throw Exception ("-overlay.no_threshold_max must follow -overlay.load");
+      overlays.back().thresh_max = NaN;
+    }
+    else if (o.opt->is ("overlay.levels")) {
+      if (overlays.empty()) throw Exception ("-overlay.levels must follow -overlay.load");
+      overlays.back().cmap.set_levels (o[0]);
+    }
+    else if (o.opt->is ("overlay.interpolation")) {
+      if (overlays.empty()) throw Exception ("-overlay.interpolation must follow -overlay.load");
+      overlays.back().interpolate = o[0];
+    }
+  }
 
 #ifdef MRTRIX_WINDOWS
   interactive = false;

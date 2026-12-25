@@ -47,7 +47,14 @@ namespace MR {
         bool scaling_set () const { return std::isfinite (_offset) && std::isfinite (_scale); }
         void invalidate_scaling () { _offset = _scale = NaN; }
         void set_scaling (float offset, float scale) { _offset = offset*ncolours; _scale = scale*ncolours; }
-        void set_scaling_min_max (float vmin, float vmax) { float dv = vmax - vmin; set_scaling (-vmin/dv, 1.0f/dv ); }
+        void set_scaling_min_max (float vmin, float vmax) {
+          if (vmax <= vmin) {
+            vmin -= 0.5f;
+            vmax += 0.5f;
+          }
+          float dv = vmax - vmin;
+          set_scaling (-vmin/dv, 1.0f/dv);
+        }
         void update_scaling (float x, float y) {
           float mid = (ncolours*(0.5f - BrightnessIncrement*x) - _offset) / _scale;
           _scale = std::exp (std::log(_scale) - ContrastIncrement * y);
@@ -84,6 +91,11 @@ namespace MR {
       public:
         void add (int colourmap_ID, int num_colours) {
           cmaps.push_back({ colourmap_ID, next_index(), num_colours });
+        }
+
+        void add (CMap cmap) {
+          cmap.index = next_index();
+          cmaps.push_back (cmap);
         }
 
         void add (const std::vector<std::array<int, 3>>& colours) {
