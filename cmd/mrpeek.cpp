@@ -87,7 +87,7 @@ void usage ()
             "0: L/R (sagittal); 1: A/P (coronal); 2 I/S (axial); 3 volumes... ")
   +   Argument ("number").type_integer(0)
 
-  + Option ("intensity_range",
+  + Option ("range",
             "specify intensity range of the data. The image intensity will be scaled "
             "between the specified minimum and maximum intensity values. "
             "By default, percentile scaling is used. ")
@@ -120,6 +120,9 @@ void usage ()
   + Option ("zoom",
             "scale the image size by the supplied factor")
     + Argument ("factor").type_float()
+
+  + Option ("interpolation",
+            "enable linear interpolation (default: nearest neighbour)")
 
   + Option ("notext",
             "omit text output to show only the sixel image")
@@ -1153,7 +1156,7 @@ void run ()
   colourmaps.add (STATIC_CMAP);
   colourmaps.add (colourmap_ID, levels);
 
-  auto opt = get_options ("intensity_range");
+  auto opt = get_options ("range");
   if (opt.size()) {
     colourmaps[1].set_scaling_min_max (opt[0][0], opt[0][1]);
   }
@@ -1190,6 +1193,7 @@ void run ()
   if (zoom_factor <= 0)
     throw Exception ("zoom value needs to be positive");
 
+  interpolate = get_options ("interpolation").size();
   colorbar = show_text = !get_options ("notext").size();
   show_image = !get_options ("noimage").size();
 
