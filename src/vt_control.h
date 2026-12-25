@@ -11,6 +11,7 @@ namespace MR {
   namespace VT {
 
     constexpr const char* ClearScreen = "\x1b[2J";
+    constexpr const char* ClearToEndOfScreen = "\x1b[J";
     constexpr const char* AlternateScreen = "\x1b[?1049h";
     constexpr const char* MainScreen = "\x1b[?1049l";
     constexpr const char* SaveScreen = "\x1b[?47h";
@@ -69,6 +70,16 @@ namespace MR {
     MouseMode mouse_mode ();
     int cell_width ();
     int cell_height ();
+    int term_rows ();
+    int term_cols ();
+
+    struct LogEntry {
+      int type;
+      std::string msg;
+    };
+
+    const std::vector<LogEntry>& log_messages ();
+    std::string format_log_entry (const LogEntry& entry, int max_cols = 0);
 
     enum MouseButton {
       MouseLeft, MouseMiddle, MouseRight,

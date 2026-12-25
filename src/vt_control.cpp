@@ -9,6 +9,7 @@
 #endif
 
 
+#include "app.h"
 #include "exception.h"
 #include "vt_control.h"
 #include "debug.h"
@@ -36,6 +37,33 @@ namespace MR {
       MouseMode current_mouse_mode = MouseModeX10;
       int term_cell_width = 0;
       int term_cell_height = 0;
+      bool in_raw_mode = false;
+      bool stderr_is_tty = false;
+      void (*orig_report_func) (const std::string& msg, int type) = nullptr;
+      std::vector<LogEntry> captured_logs;
+
+      void vt_report_to_user_func (const std::string& msg, int type)
+      {
+        captured_logs.push_back ({ type, msg });
+        if (!stderr_is_tty && orig_report_func) {
+          orig_report_func (msg, type);
+          return;
+        }
+        if (type == 1 && App::fail_on_warn)
+          throw Exception ("terminating due to request to fail on warning");
+      }
+
+      void restore_terminal_on_signal ()
+      {
+        if (!in_raw_mode)
+          return;
+        in_raw_mode = false;
+#ifndef MRTRIX_WINDOWS
+        tcsetattr (STDIN_FILENO, TCSAFLUSH, &orig_termios);
+#endif
+        constexpr const char seq[] = "\x1b[?1049l\x1b[?25h\x1b[?1016l\x1b[?1006l\x1b[?1002l";
+        if (write (STDOUT_FILENO, seq, sizeof(seq) - 1) < 0) { }
+      }
 
       void init_mouse_mode ()
       {
@@ -147,6 +175,64 @@ namespace MR {
       return term_cell_height;
     }
 
+    int term_rows ()
+    {
+#ifndef MRTRIX_WINDOWS
+      struct winsize ws;
+      if (ioctl (STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_row > 0)
+        return ws.ws_row;
+#endif
+      return 0;
+    }
+
+    int term_cols ()
+    {
+#ifndef MRTRIX_WINDOWS
+      struct winsize ws;
+      if (ioctl (STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 0)
+        return ws.ws_col;
+#endif
+      return 0;
+    }
+
+    const std::vector<LogEntry>& log_messages ()
+    {
+      return captured_logs;
+    }
+
+    std::string format_log_entry (const LogEntry& entry, int max_cols)
+    {
+      const char* prefix = "";
+      const char* colour = "";
+      switch (entry.type) {
+        case 0: prefix = "[ERROR] ";   colour = "\x1b[01;31m"; break;
+        case 1: prefix = "[WARNING] "; colour = "\x1b[00;31m"; break;
+        case 2: prefix = "[INFO] ";    colour = "\x1b[00;32m"; break;
+        case 3: prefix = "[DEBUG] ";   colour = "\x1b[00;34m"; break;
+        default: break;
+      }
+
+      std::string body = std::string (prefix) + entry.msg;
+      for (char& ch : body)
+        if (ch == '\n' || ch == '\r')
+          ch = ' ';
+
+      const std::string lead = App::NAME + ": ";
+      if (max_cols > 0) {
+        const size_t avail = (size_t(max_cols) > lead.size()) ? (size_t(max_cols) - lead.size()) : 0;
+        if (body.size() > avail) {
+          if (avail > 3)
+            body = body.substr (0, avail - 3) + "...";
+          else
+            body = body.substr (0, avail);
+        }
+      }
+
+      if (App::terminal_use_colour && colour[0])
+        return lead + colour + body + TextReset;
+      return lead + body;
+    }
+
 
     void enter_raw_mode ()
     {
@@ -158,6 +244,8 @@ namespace MR {
       if (!isatty (STDIN_FILENO))
         if (!freopen ("/dev/tty", "r", stdin))
           throw Exception ("failed to remap stdin to the terminal");
+
+      stderr_is_tty = isatty (STDERR_FILENO);
 
       // enable raw mode:
       struct termios raw;
@@ -171,7 +259,12 @@ namespace MR {
       tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw);
 #endif
 
-      SignalHandler::on_signal (exit_raw_mode);
+      captured_logs.clear();
+      orig_report_func = MR::report_to_user_func;
+      MR::report_to_user_func = vt_report_to_user_func;
+      in_raw_mode = true;
+
+      SignalHandler::on_signal (restore_terminal_on_signal);
 
       std::cout << AlternateScreen << CursorOff << MouseTrackingOn;
       std::cout.flush();
@@ -182,11 +275,29 @@ namespace MR {
 
     void exit_raw_mode ()
     {
+      if (!in_raw_mode)
+        return;
+      in_raw_mode = false;
+
 #ifndef MRTRIX_WINDOWS
       tcsetattr(STDIN_FILENO, TCSAFLUSH, &orig_termios);
 #endif
       std::cout << MainScreen << CursorOn << MouseSGRPixelOff << MouseSGROff << MouseTrackingOff;
       std::cout.flush();
+
+      if (orig_report_func) {
+        MR::report_to_user_func = orig_report_func;
+        orig_report_func = nullptr;
+      }
+
+      if (stderr_is_tty && !captured_logs.empty()) {
+        const bool saved_fail_on_warn = App::fail_on_warn;
+        App::fail_on_warn = false;
+        for (const auto& entry : captured_logs)
+          MR::report_to_user_func (entry.msg, entry.type);
+        App::fail_on_warn = saved_fail_on_warn;
+      }
+      captured_logs.clear();
     }
 
 

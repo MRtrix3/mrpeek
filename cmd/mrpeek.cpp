@@ -27,6 +27,7 @@ vector<std::string> colourmap_choices_std;
 vector<const char*> colourmap_choices_cstr;
 
 enum ArrowMode { ARROW_SLICEVOL, ARROW_COLOUR, ARROW_CROSSHAIR, N_ARROW_MODES };
+enum LogDisplayMode { LOG_OFF, LOG_LATEST, LOG_TAIL };
 
 
 // commmand-line description and syntax:
@@ -147,6 +148,8 @@ bool crosshair = true, colorbar = true, orthoview = true, interactive = true;
 bool do_plot = false, show_image = true, interpolate = false, show_text = true;
 vector<int> focus (3, 0);  // relative to original image grid
 ArrowMode x_arrow_mode = ARROW_SLICEVOL, arrow_mode = x_arrow_mode;
+LogDisplayMode log_mode = LOG_LATEST;
+int last_image_height = 0, last_plot_height = 0;
 Sixel::ColourMaps colourmaps;
 Sixel::ColourMaps plot_cmaps;
 
@@ -378,6 +381,7 @@ std::string plot (ImageType& image, int plot_axis)
   const int pad = std::max(radius, std::max<int>(2, std::round(2*zoom)));
   const int x_dim = std::max(100.0, 2.0f * std::max(std::max (image.size(0)*image.spacing(0), image.size(1)*image.spacing(1)), image.size(2)*image.spacing(2)) * zoom) + 2 * pad;
   const int y_dim = std::round((float) x_dim / 1.618033) + 2 * pad;
+  last_plot_height = y_dim;
 
   for (int n = 0; n < 3; ++n)
     image.index(n) = focus[n];
@@ -512,6 +516,7 @@ std::string display_image (ImageType& image, const Sixel::CMap& cmap, int colour
 
     // set up canvas:
     const int panel_y_dim = std::max(regrid[0].size(2), regrid[2].size(1));
+    last_image_height = panel_y_dim;
     Sixel::Encoder encoder (colourbar_offset + regrid[0].size(1)+regrid[1].size(0)+regrid[2].size(0),
         panel_y_dim, colourmaps);
 
@@ -552,6 +557,7 @@ std::string display_image (ImageType& image, const Sixel::CMap& cmap, int colour
     auto regrid = get_regridder (image, slice_axis);
     const int x_dim = regrid.size (x_axis);
     const int y_dim = regrid.size (y_axis);
+    last_image_height = y_dim;
 
     panels.push_back ({ slice_axis, x_axis, y_axis, colourbar_offset, 0, x_dim, y_dim, 0, x_dim, y_dim });
 
@@ -615,6 +621,7 @@ std::string display (ImageType& image, Sixel::ColourMaps& colourmaps)
   }
   else {
     panels.clear();
+    last_image_height = 0;
   }
 
 
@@ -634,6 +641,41 @@ std::string display (ImageType& image, Sixel::ColourMaps& colourmaps)
     out += std::string(" | help: ") + TextUnderscore + "?" + TextReset;
   if (do_plot)
     out += plot (image, plot_axis);
+
+  if (interactive) {
+    const auto& logs = log_messages();
+    if (log_mode != LOG_OFF && !logs.empty()) {
+      const int ch = cell_height() > 0 ? cell_height() : 16;
+      int used_rows = 0;
+      if (show_image) {
+        if (show_text) used_rows += 2;
+        used_rows += (last_image_height + ch - 1) / ch + 1;
+      }
+      if (show_text) used_rows += 1;
+      if (do_plot)
+        used_rows += 2 + (show_text ? 2 : 0) + (last_plot_height + ch - 1) / ch + 1;
+
+      const int rows = term_rows();
+      const int cols = term_cols();
+      const int max_cols = cols > 1 ? cols - 1 : 0;
+      const int avail_rows = rows > 0 ? std::max (0, rows - used_rows) : 5;
+      const int max_lines = (log_mode == LOG_TAIL) ? std::min (10, avail_rows) : std::min (1, avail_rows);
+
+      if (max_lines > 0) {
+        const size_t n_show = std::min<size_t> (max_lines, logs.size());
+        const size_t start = logs.size() - n_show;
+        for (size_t i = start; i < logs.size(); ++i) {
+          std::string line = format_log_entry (logs[i], max_cols);
+          if (log_mode == LOG_LATEST && logs.size() > 1) {
+            const std::string suffix = " (" + str(logs.size()) + " msgs, L: log)";
+            line = format_log_entry (logs[i], max_cols > int(suffix.size()) ? max_cols - int(suffix.size()) : max_cols) + suffix;
+          }
+          out += move_down (1) + CarriageReturn + ClearLine + line;
+        }
+      }
+    }
+    out += ClearToEndOfScreen;
+  }
 
   return out;
 }
@@ -682,6 +724,7 @@ void show_help ()
     + key ("Esc", "reset brightness / contrast")
     + key ("1-9", "select colourmap")
     + key ("l", "select number of colourmap levels")
+    + key ("L", "toggle log / debug message display")
     + key ("p", "intensity plot along specified axis")
     + move_cursor(Down,1)
     + key ("q / Q / Crtl-C", "exit mrpeek")
@@ -763,16 +806,19 @@ bool query_int (const std::string& prompt,
 class CallBack : public EventLoop::CallBack
 {
   public:
-    CallBack (ImageType& image) : image (image), xp (0), yp (0), drag_panel (-1), need_update (true) { }
+    CallBack (ImageType& image) : image (image), xp (0), yp (0), drag_panel (-1), last_log_count (0), need_update (true) { }
 
     bool operator() (int event, const std::vector<int>& param) override
     {
 
       if (!event) {
+        if (log_mode != LOG_OFF && log_messages().size() != last_log_count)
+          need_update = true;
         if (need_update) {
           need_update = false;
           std::cout << CursorHome << display (image, colourmaps);
           std::cout.flush();
+          last_log_count = log_messages().size();
         }
         return true;;
       }
@@ -1014,6 +1060,7 @@ class CallBack : public EventLoop::CallBack
                       colourmaps[1].set_levels (levels);
                     }
                   } break;
+        case 'L': log_mode = (log_mode == LOG_TAIL) ? LOG_OFF : LOG_TAIL; break;
         case 'p': do_plot = query_int ("select plot axis [0 ... "+str(image.ndim()-1)+"]: ",
                       plot_axis, 0, image.ndim()-1);
                   if (!do_plot) std::cout << ClearScreen;
@@ -1045,6 +1092,7 @@ class CallBack : public EventLoop::CallBack
     ImageType& image;
     int xp, yp;
     int drag_panel;
+    size_t last_log_count;
     bool need_update;
 };
 
@@ -1139,6 +1187,8 @@ void run ()
     std::cout << display (image, colourmaps) << "\n";
     return;
   }
+
+  log_mode = (App::log_level >= 2) ? LOG_TAIL : LOG_LATEST;
 
   try {
     // start loop
