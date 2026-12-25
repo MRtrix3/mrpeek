@@ -22,6 +22,8 @@ namespace MR {
 
     constexpr const char* CursorOff = "\x1b[?25l";
     constexpr const char* CursorOn = "\x1b[?25h";
+    constexpr const char* SaveCursor = "\x1b" "7";
+    constexpr const char* RestoreCursor = "\x1b" "8";
 
     constexpr const char* TextUnderscore = "\x1b[4m";
     constexpr const char* TextForegroundYellow = "\x1b[33m";
@@ -47,6 +49,7 @@ namespace MR {
 
     constexpr char Escape = '\x1b';
     constexpr char CtrlC = '\x03';
+    constexpr char Tab = '\t';
     constexpr char CarriageReturn = '\r';
     constexpr char Backspace = '\x7F';
     constexpr int Up = 0x0141;
@@ -54,6 +57,7 @@ namespace MR {
     constexpr int Right = 0x0143;
     constexpr int Left = 0x0144;
     constexpr int CSImask = 0x0100;
+    constexpr int ShiftTab = CSImask | 'Z';
     constexpr int MouseEvent = 0x1000;
     constexpr int FunctionKey = 0x2000;
     constexpr int DECRPM = 0x3000;

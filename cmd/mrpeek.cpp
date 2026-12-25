@@ -1,6 +1,8 @@
 #include "command.h"
 #include "file/config.h"
+#include "file/path.h"
 #include "image.h"
+#include "transform.h"
 #include "algo/loop.h"
 #include "interp/nearest.h"
 #include "interp/linear.h"
@@ -66,7 +68,7 @@ void usage ()
     "instructions.";
 
   ARGUMENTS
-  + Argument ("in", "the input image.").type_image_in ();
+  + Argument ("in", "the input image(s).").type_image_in ().allow_multiple();
 
   OPTIONS
 #ifndef MRTRIX_WINDOWS
@@ -144,18 +146,37 @@ using CubicReslicer = Adapter::Reslice<Interp::Cubic, ImageType>;
 
 
 
+struct ImageEntry {
+  ImageType image;
+  Sixel::ColourMaps colourmaps;
+  vector<int> focus;
+  int high_axis;
+
+  ImageEntry (ImageType&& img, int cmap_ID, int num_levels) :
+    image (std::move (img)),
+    focus (3, 0),
+    high_axis (image.ndim() > 4 ? 4 : -1)
+  {
+    colourmaps.add (STATIC_CMAP);
+    colourmaps.add (cmap_ID, num_levels);
+    for (int a = 0; a < 3; ++a)
+      focus[a] = std::round (image.size(a) / 2.0);
+  }
+};
+
 // Global variables to hold slide dislay parameters:
 // These will need to be moved into a struct/class eventually...
-int levels = 32;
+int levels = 32, default_colourmap_ID = 0;
 int x_axis, y_axis, slice_axis = 2, plot_axis = slice_axis, high_axis = -1;
-value_type pmin = DEFAULT_PMIN, pmax = DEFAULT_PMAX, zoom = 1.0;
+value_type pmin = DEFAULT_PMIN, pmax = DEFAULT_PMAX, zoom = 1.0, zoom_factor = 1.0;
 bool crosshair = true, colorbar = true, orthoview = true, interactive = true;
 bool do_plot = false, show_image = true, interpolate = false, show_text = true;
 vector<int> focus (3, 0);  // relative to original image grid
 ArrowMode x_arrow_mode = ARROW_SLICEVOL, arrow_mode = x_arrow_mode;
 LogDisplayMode log_mode = LOG_LATEST;
-int last_image_height = 0, last_plot_height = 0;
-Sixel::ColourMaps colourmaps;
+int last_image_height = 0, last_plot_height = 0, last_display_rows = 0;
+vector<ImageEntry> images;
+size_t current_image_idx = 0;
 Sixel::ColourMaps plot_cmaps;
 
 
@@ -506,8 +527,9 @@ struct PanelRect {
 };
 vector<PanelRect> panels;
 
-std::string display_image (ImageType& image, const Sixel::CMap& cmap, int colourbar_offset)
+std::string display_image (ImageType& image, const Sixel::ColourMaps& cmaps, int colourbar_offset)
 {
+  const auto& cmap = cmaps[1];
   std::string out;
   panels.clear();
   if (orthoview) {
@@ -523,7 +545,7 @@ std::string display_image (ImageType& image, const Sixel::CMap& cmap, int colour
     const int panel_y_dim = std::max(regrid[0].size(2), regrid[2].size(1));
     last_image_height = panel_y_dim;
     Sixel::Encoder encoder (colourbar_offset + regrid[0].size(1)+regrid[1].size(0)+regrid[2].size(0),
-        panel_y_dim, colourmaps);
+        panel_y_dim, cmaps);
 
     if (colorbar) draw_colourbar (encoder.viewport (0, 0, COLOURBAR_WIDTH), cmap);
 
@@ -566,7 +588,7 @@ std::string display_image (ImageType& image, const Sixel::CMap& cmap, int colour
 
     panels.push_back ({ slice_axis, x_axis, y_axis, colourbar_offset, 0, x_dim, y_dim, 0, x_dim, y_dim });
 
-    Sixel::Encoder encoder (colourbar_offset+x_dim, y_dim, colourmaps);
+    Sixel::Encoder encoder (colourbar_offset+x_dim, y_dim, cmaps);
     if (colorbar) draw_colourbar (encoder.viewport (0, 0, COLOURBAR_WIDTH), cmap);
 
     auto view = encoder.viewport(colourbar_offset, 0);
@@ -611,12 +633,33 @@ std::string display (ImageType& image, Sixel::ColourMaps& colourmaps)
       autoscale (image, cmap);
     if (show_text) {
       out += ClearLine;
+      const std::string max_str = str (cmap.max(), 4);
       if (arrow_mode == ARROW_COLOUR)
         out += TextForegroundYellow;
-      out += str(cmap.max(),4) + TextReset + move_down(1) + position_cursor_at_col (2);
+      out += max_str + TextReset;
+
+      std::string title;
+      if (images.size() > 1)
+        title = "[" + str (current_image_idx + 1) + "/" + str (images.size()) + "] ";
+      title += Path::basename (image.name());
+
+      const int cols = interactive ? term_cols() : 0;
+      const int max_cols = cols > 1 ? cols - 1 : 0;
+      const size_t prefix_len = max_str.size() + 3;
+      if (max_cols > 0 && prefix_len + title.size() > size_t (max_cols)) {
+        const size_t avail = size_t (max_cols) > prefix_len ? size_t (max_cols) - prefix_len : 0;
+        if (avail > 3)
+          title = title.substr (0, avail - 3) + "...";
+        else
+          title = title.substr (0, avail);
+      }
+      if (!title.empty())
+        out += "   " + title;
+
+      out += move_down(1) + position_cursor_at_col (2);
     }
 
-    out += display_image (image, cmap, 2*COLOURBAR_WIDTH) + CarriageReturn + ClearLine;
+    out += display_image (image, colourmaps, 2*COLOURBAR_WIDTH) + CarriageReturn + ClearLine;
 
     if (show_text) {
       if (arrow_mode == ARROW_COLOUR)
@@ -648,18 +691,19 @@ std::string display (ImageType& image, Sixel::ColourMaps& colourmaps)
     out += plot (image, plot_axis);
 
   if (interactive) {
+    const int ch = cell_height() > 0 ? cell_height() : 16;
+    int used_rows = 0;
+    if (show_image) {
+      if (show_text) used_rows += 2;
+      used_rows += (last_image_height + ch - 1) / ch + 1;
+    }
+    if (show_text) used_rows += 1;
+    if (do_plot)
+      used_rows += 2 + (show_text ? 2 : 0) + (last_plot_height + ch - 1) / ch + 1;
+
+    size_t n_log_lines = 0;
     const auto& logs = log_messages();
     if (log_mode != LOG_OFF && !logs.empty()) {
-      const int ch = cell_height() > 0 ? cell_height() : 16;
-      int used_rows = 0;
-      if (show_image) {
-        if (show_text) used_rows += 2;
-        used_rows += (last_image_height + ch - 1) / ch + 1;
-      }
-      if (show_text) used_rows += 1;
-      if (do_plot)
-        used_rows += 2 + (show_text ? 2 : 0) + (last_plot_height + ch - 1) / ch + 1;
-
       const int rows = term_rows();
       const int cols = term_cols();
       const int max_cols = cols > 1 ? cols - 1 : 0;
@@ -667,8 +711,8 @@ std::string display (ImageType& image, Sixel::ColourMaps& colourmaps)
       const int max_lines = (log_mode == LOG_TAIL) ? std::min (10, avail_rows) : std::min (1, avail_rows);
 
       if (max_lines > 0) {
-        const size_t n_show = std::min<size_t> (max_lines, logs.size());
-        const size_t start = logs.size() - n_show;
+        n_log_lines = std::min<size_t> (max_lines, logs.size());
+        const size_t start = logs.size() - n_log_lines;
         for (size_t i = start; i < logs.size(); ++i) {
           std::string line = format_log_entry (logs[i], max_cols);
           if (log_mode == LOG_LATEST && logs.size() > 1) {
@@ -679,6 +723,7 @@ std::string display (ImageType& image, Sixel::ColourMaps& colourmaps)
         }
       }
     }
+    last_display_rows = used_rows + int (n_log_lines);
     out += ClearToEndOfScreen;
   }
 
@@ -731,6 +776,8 @@ void show_help ()
     + key ("l", "select number of colourmap levels")
     + key ("L", "toggle log / debug message display")
     + key ("p", "intensity plot along specified axis")
+    + key ("Tab / Shift+Tab", "next / previous image")
+    + key ("Ctrl-O / Ctrl-W", "open / close image")
     + move_cursor(Down,1)
     + key ("q / Q / Crtl-C", "exit mrpeek")
     + move_cursor(Down,1)
@@ -808,13 +855,347 @@ bool query_int (const std::string& prompt,
 
 
 
-class CallBack : public EventLoop::CallBack
+bool query_string (const std::string& prompt, std::string& value, bool complete_path = false)
 {
-  public:
-    CallBack (ImageType& image) : image (image), xp (0), yp (0), drag_panel (-1), last_log_count (0), need_update (true) { }
+  std::cout << CursorOn << CarriageReturn << ClearLine << prompt << ClearToEndOfScreen;
+  std::cout.flush();
+
+  struct CallBack : public EventLoop::CallBack
+  {
+    CallBack (const std::string& prompt, bool complete_path) :
+      prompt (prompt), complete_path (complete_path), cancelled (false),
+      last_was_tab (false), showing_completions (false) { }
+
+    void redraw () {
+      std::cout << CarriageReturn << ClearLine << prompt << response << ClearToEndOfScreen;
+      std::cout.flush();
+      showing_completions = false;
+    }
+
+    void show_completions (const vector<std::string>& display_names, const vector<bool>& is_dirs) {
+      const int rows = term_rows();
+      const int cols = term_cols();
+      const int max_cols = cols > 1 ? cols - 1 : 79;
+      const int avail_below = rows > 0 ? std::max (0, rows - last_display_rows) : 6;
+
+      std::string out = SaveCursor;
+      if (display_names.empty()) {
+        if (avail_below >= 1)
+          out += move_down (1) + CarriageReturn + ClearLine + std::string (TextForegroundYellow) + "(no matches)" + TextReset + ClearToEndOfScreen;
+        else {
+          const std::string hint = "  (no matches)";
+          if (int (prompt.size() + response.size() + hint.size()) <= max_cols)
+            out += std::string (TextForegroundYellow) + hint + TextReset;
+        }
+      }
+      else if (avail_below >= 1) {
+        const int max_rows = std::min (avail_below, 8);
+        size_t max_len = 0;
+        for (const auto& s : display_names)
+          max_len = std::max (max_len, s.size());
+        const int col_w = std::min (max_cols, int (max_len) + 2);
+        const int n_cols = std::max (1, max_cols / col_w);
+        const size_t total_slots = size_t (max_rows) * size_t (n_cols);
+        const bool truncated = display_names.size() > total_slots;
+        const size_t n_show = truncated ? (total_slots > 0 ? total_slots - 1 : 0) : display_names.size();
+        const int n_rows = std::min (max_rows, int ((display_names.size() + n_cols - 1) / n_cols));
+
+        for (int r = 0; r < n_rows; ++r) {
+          out += move_down (1) + CarriageReturn + ClearLine;
+          int line_len = 0;
+          for (int c = 0; c < n_cols; ++c) {
+            const size_t idx = size_t (r) * size_t (n_cols) + size_t (c);
+            if (idx >= display_names.size())
+              break;
+            if (truncated && idx == n_show) {
+              const std::string more = "... (+" + str (display_names.size() - n_show) + " more)";
+              const int rem = max_cols - line_len;
+              if (rem > 0)
+                out += std::string (TextForegroundYellow) + more.substr (0, rem) + TextReset;
+              break;
+            }
+            std::string item = display_names[idx];
+            if (int (item.size()) > col_w - 1 && col_w > 4)
+              item = item.substr (0, col_w - 4) + "...";
+            const int pad = (c + 1 < n_cols) ? std::max (1, col_w - int (item.size())) : 0;
+            if (line_len + int (item.size()) > max_cols)
+              break;
+            if (is_dirs[idx])
+              out += std::string (TextForegroundCyan) + item + TextReset;
+            else
+              out += item;
+            line_len += int (item.size());
+            if (pad > 0 && line_len + pad <= max_cols) {
+              out += std::string (pad, ' ');
+              line_len += pad;
+            }
+          }
+        }
+        out += ClearToEndOfScreen;
+      }
+      else {
+        // Prompt is on the bottom row: show compact inline preview after cursor
+        const int rem = max_cols - int (prompt.size() + response.size());
+        if (rem > 6) {
+          std::string hint = "  [";
+          size_t shown = 0;
+          for (size_t i = 0; i < display_names.size(); ++i) {
+            const std::string sep = shown ? " " : "";
+            if (int (hint.size() + sep.size() + display_names[i].size() + 12) > rem) {
+              hint += " +" + str (display_names.size() - shown);
+              break;
+            }
+            hint += sep + display_names[i];
+            ++shown;
+          }
+          hint += "]";
+          out += std::string (TextForegroundYellow) + hint.substr (0, rem) + TextReset;
+        }
+      }
+      out += RestoreCursor;
+      std::cout << out;
+      std::cout.flush();
+      showing_completions = true;
+    }
+
+    void do_tab_complete () {
+      if (!complete_path)
+        return;
+      std::string expanded = response;
+      bool tilde = false;
+      if (expanded == "~" || (expanded.size() >= 2 && expanded[0] == '~' && expanded[1] == '/')) {
+        try {
+          expanded = Path::home() + expanded.substr (1);
+          tilde = true;
+        } catch (...) { return; }
+      }
+      const std::string dir = Path::dirname (expanded);
+      const std::string prefix = Path::basename (expanded);
+      vector<std::string> matches;
+      try {
+        Path::Dir d (dir);
+        std::string entry;
+        while ((entry = d.read_name()).size()) {
+          if (prefix.empty() && !entry.empty() && entry[0] == '.')
+            continue;
+          if (entry.compare (0, prefix.size(), prefix) == 0)
+            matches.push_back (entry);
+        }
+      } catch (...) { return; }
+
+      if (matches.empty()) {
+        show_completions ({}, {});
+        last_was_tab = false;
+        return;
+      }
+
+      std::sort (matches.begin(), matches.end());
+
+      std::string common = matches[0];
+      for (size_t i = 1; i < matches.size(); ++i) {
+        size_t k = 0;
+        while (k < common.size() && k < matches[i].size() && common[k] == matches[i][k])
+          ++k;
+        common.resize (k);
+      }
+
+      std::string completed = dir.empty() ? common : Path::join (dir, common);
+      if (matches.size() == 1) {
+        try {
+          if (Path::is_dir (completed) && (completed.empty() || completed.back() != '/'))
+            completed += '/';
+        } catch (...) { }
+      }
+      if (tilde) {
+        const std::string h = Path::home();
+        if (completed.compare (0, h.size(), h) == 0)
+          completed = "~" + completed.substr (h.size());
+      }
+
+      const bool changed = (completed != response);
+      response = completed;
+      if (changed || matches.size() == 1)
+        redraw();
+
+      if (matches.size() == 1) {
+        last_was_tab = false;
+        return;
+      }
+
+      if (last_was_tab) {
+        vector<std::string> display_names;
+        vector<bool> is_dirs;
+        display_names.reserve (matches.size());
+        is_dirs.reserve (matches.size());
+        for (const auto& m : matches) {
+          const std::string full = dir.empty() ? m : Path::join (dir, m);
+          bool is_d = false;
+          try { is_d = Path::is_dir (full); } catch (...) { }
+          display_names.push_back (is_d ? (m + "/") : m);
+          is_dirs.push_back (is_d);
+        }
+        show_completions (display_names, is_dirs);
+      }
+      last_was_tab = true;
+    }
 
     bool operator() (int event, const std::vector<int>& param) override
     {
+      if (!event)
+        return true;
+      if (event == CarriageReturn)
+        return false;
+      if (event == Escape || event == CtrlC) {
+        cancelled = true;
+        response.clear();
+        return false;
+      }
+      if (event == Tab) {
+        do_tab_complete();
+        return true;
+      }
+
+      last_was_tab = false;
+      if (event == Backspace || event == Ctrl ('h')) {
+        if (response.size()) {
+          response.pop_back();
+          redraw();
+        }
+        else if (showing_completions)
+          redraw();
+      }
+      else if (event == Ctrl ('u')) {
+        response.clear();
+        redraw();
+      }
+      else if (event == Ctrl ('w')) {
+        while (response.size() && response.back() == '/')
+          response.pop_back();
+        while (response.size() && response.back() != '/' && response.back() != ' ')
+          response.pop_back();
+        redraw();
+      }
+      else if (event >= 32 && event <= 126) {
+        response += char(event);
+        if (showing_completions)
+          redraw();
+        else {
+          std::cout << char(event);
+          std::cout.flush();
+        }
+      }
+      return true;
+    }
+
+    const std::string& prompt;
+    bool complete_path;
+    bool cancelled;
+    bool last_was_tab;
+    bool showing_completions;
+    std::string response;
+  } callback (prompt, complete_path);
+
+  EventLoop (callback).run();
+  std::cout << CursorOff << ClearToEndOfScreen;
+  std::cout.flush();
+
+  if (callback.cancelled || callback.response.empty())
+    return false;
+  value = callback.response;
+  return true;
+}
+
+
+
+
+
+
+value_type compute_zoom (const ImageType& image, value_type factor)
+{
+  const int cw = cell_width() > 0 ? cell_width() : DEFAULT_CELL_WIDTH;
+  const int sixel_x0 = show_text ? cw : 0;
+  const int avail_px = std::max (1, DEFAULT_TERMINAL_COLS * cw - sixel_x0 - 2 * COLOURBAR_WIDTH);
+
+  default_type total_mm = 0.0;
+  if (orthoview)
+    total_mm = image.size(1) * image.spacing(1) + 2.0 * image.size(0) * image.spacing(0);
+  else
+    total_mm = image.size(x_axis) * image.spacing(x_axis);
+
+  const value_type z = factor * value_type (avail_px / total_mm);
+  DEBUG ("computed zoom: " + str(z) + " px/mm (factor=" + str(factor) +
+      ", target_width=" + str(avail_px) + " px, cell_width=" + str(cw) + " px, extent=" + str(total_mm) + " mm)");
+  return z;
+}
+
+
+
+
+
+
+bool map_focus_from_scanner (const Eigen::Vector3d& scanner, const ImageType& target, vector<int>& out_focus)
+{
+  const Eigen::Vector3d vox = Transform (target).scanner2voxel * scanner;
+  if (vox[0] >= -0.5 && vox[0] <= target.size(0) - 0.5 &&
+      vox[1] >= -0.5 && vox[1] <= target.size(1) - 0.5 &&
+      vox[2] >= -0.5 && vox[2] <= target.size(2) - 0.5) {
+    for (int a = 0; a < 3; ++a)
+      out_focus[a] = std::max (0, std::min (int(std::round (vox[a])), int(target.size(a)) - 1));
+    return true;
+  }
+  return false;
+}
+
+
+
+
+
+
+void switch_image (size_t new_idx, bool map_focus = true)
+{
+  if (images.empty())
+    return;
+  new_idx %= images.size();
+  const size_t old_idx = current_image_idx;
+  Eigen::Vector3d scanner;
+  bool have_scanner = false;
+  if (old_idx < images.size()) {
+    images[old_idx].focus = focus;
+    images[old_idx].high_axis = high_axis;
+    if (map_focus && old_idx != new_idx) {
+      scanner = Transform (images[old_idx].image).voxel2scanner * Eigen::Vector3d (focus[0], focus[1], focus[2]);
+      have_scanner = true;
+    }
+  }
+
+  current_image_idx = new_idx;
+  auto& next = images[current_image_idx];
+  high_axis = next.high_axis;
+  if (!have_scanner || !map_focus_from_scanner (scanner, next.image, focus))
+    focus = next.focus;
+
+  if (plot_axis >= int(next.image.ndim()))
+    plot_axis = next.image.ndim() - 1;
+
+  zoom = compute_zoom (next.image, zoom_factor);
+  std::cout << ClearScreen;
+}
+
+
+
+
+
+
+class CallBack : public EventLoop::CallBack
+{
+  public:
+    CallBack () : xp (0), yp (0), drag_panel (-1), last_log_count (0), need_update (true) { }
+
+    bool operator() (int event, const std::vector<int>& param) override
+    {
+      auto& entry = images[current_image_idx];
+      auto& image = entry.image;
+      auto& colourmaps = entry.colourmaps;
 
       if (!event) {
         if (log_mode != LOG_OFF && log_messages().size() != last_log_count)
@@ -1052,8 +1433,8 @@ class CallBack : public EventLoop::CallBack
         case 'r': focus[x_axis] = std::round (image.size(x_axis)/2); focus[x_axis] = std::round (image.size(x_axis)/2);
                   focus[slice_axis] = std::round (image.size(slice_axis)/2); break;
         case 'i': interpolate = !interpolate; break;
-        case '+': zoom *= 1.1; std::cout << ClearScreen; break;
-        case '-': zoom /= 1.1; std::cout << ClearScreen; break;
+        case '+': zoom_factor *= 1.1; zoom = compute_zoom (image, zoom_factor); std::cout << ClearScreen; break;
+        case '-': zoom_factor /= 1.1; zoom = compute_zoom (image, zoom_factor); std::cout << ClearScreen; break;
         case ' ':
         case 'x': arrow_mode = x_arrow_mode = (x_arrow_mode == ARROW_SLICEVOL) ? ARROW_CROSSHAIR : ARROW_SLICEVOL; break;
         case 'b': arrow_mode = (arrow_mode == ARROW_COLOUR) ? x_arrow_mode : ARROW_COLOUR; break;
@@ -1070,6 +1451,68 @@ class CallBack : public EventLoop::CallBack
                       plot_axis, 0, image.ndim()-1);
                   if (!do_plot) std::cout << ClearScreen;
                   break;
+        case Tab:
+          if (images.size() > 1) {
+            switch_image ((current_image_idx + 1) % images.size());
+            drag_panel = -1;
+          }
+          else
+            need_update = false;
+          break;
+        case ShiftTab:
+          if (images.size() > 1) {
+            switch_image ((current_image_idx + images.size() - 1) % images.size());
+            drag_panel = -1;
+          }
+          else
+            need_update = false;
+          break;
+        case Ctrl ('o'): {
+                           std::string filename;
+                           if (query_string ("open image: ", filename, true)) {
+                             filename = strip (filename);
+                             if (filename.size() >= 2 &&
+                                 ((filename.front() == '"' && filename.back() == '"') ||
+                                  (filename.front() == '\'' && filename.back() == '\'')))
+                               filename = filename.substr (1, filename.size() - 2);
+                             if (filename == "~" || (filename.size() >= 2 && filename[0] == '~' && filename[1] == '/')) {
+                               try { filename = Path::home() + filename.substr (1); }
+                               catch (...) { }
+                             }
+                             try {
+                               auto img = Image<value_type>::open (filename);
+                               images.emplace_back (std::move (img), default_colourmap_ID, levels);
+                               switch_image (images.size() - 1);
+                               drag_panel = -1;
+                               INFO ("opened image: " + images[current_image_idx].image.name());
+                             }
+                             catch (Exception& E) {
+                               E.display();
+                             }
+                           }
+                         } break;
+        case Ctrl ('w'): {
+                           if (images.size() <= 1) {
+                             INFO ("closed last image: " + image.name());
+                             return false;
+                           }
+                           const std::string closed_name = image.name();
+                           const Eigen::Vector3d scanner =
+                             Transform (image).voxel2scanner * Eigen::Vector3d (focus[0], focus[1], focus[2]);
+                           images.erase (images.begin() + current_image_idx);
+                           if (current_image_idx >= images.size())
+                             current_image_idx = images.size() - 1;
+                           auto& next = images[current_image_idx];
+                           high_axis = next.high_axis;
+                           if (!map_focus_from_scanner (scanner, next.image, focus))
+                             focus = next.focus;
+                           if (plot_axis >= int(next.image.ndim()))
+                             plot_axis = next.image.ndim() - 1;
+                           zoom = compute_zoom (next.image, zoom_factor);
+                           drag_panel = -1;
+                           std::cout << ClearScreen;
+                           INFO ("closed image: " + closed_name);
+                         } break;
         case '?': show_help(); break;
 
         default:
@@ -1094,7 +1537,6 @@ class CallBack : public EventLoop::CallBack
 
 
   private:
-    ImageType& image;
     int xp, yp;
     int drag_panel;
     size_t last_log_count;
@@ -1107,28 +1549,8 @@ class CallBack : public EventLoop::CallBack
 
 
 
-value_type compute_zoom (const ImageType& image, value_type zoom_factor)
-{
-  const int cw = cell_width() > 0 ? cell_width() : DEFAULT_CELL_WIDTH;
-  const int sixel_x0 = show_text ? cw : 0;
-  const int avail_px = std::max (1, DEFAULT_TERMINAL_COLS * cw - sixel_x0 - 2 * COLOURBAR_WIDTH);
-
-  default_type total_mm = 0.0;
-  if (orthoview)
-    total_mm = image.size(1) * image.spacing(1) + 2.0 * image.size(0) * image.spacing(0);
-  else
-    total_mm = image.size(x_axis) * image.spacing(x_axis);
-
-  const value_type z = zoom_factor * value_type (avail_px / total_mm);
-  DEBUG ("computed zoom: " + str(z) + " px/mm (factor=" + str(zoom_factor) +
-      ", target_width=" + str(avail_px) + " px, cell_width=" + str(cw) + " px, extent=" + str(total_mm) + " mm)");
-  return z;
-}
-
 void run ()
 {
-  auto image = Image<value_type>::open (argument[0]);
-
   size_t projection_axes[3] = {get_options("sagittal").size(), get_options("coronal").size(), get_options("axial").size()};
   size_t psum = 0;
   for (int i = 0; i < 3; ++i) {
@@ -1136,29 +1558,33 @@ void run ()
     if (psum > 1) throw Exception("Projection axes options are mutually exclusive.");
   }
   orthoview = psum == 0;
-  high_axis = image.ndim() > 4 ? 4 : -1;
   set_axes();
-  for (int a = 0; a < 3; ++a)
-    focus[a] = std::round (image.size(a)/2.0);
 
-  int colourmap_ID = get_option_value ("colourmap", 0);
-
-  do_plot = get_options ("plot").size();
-  plot_axis = get_option_value ("plot", plot_axis);
-  if (plot_axis >= int(image.ndim()))
-    throw Exception("plot axis larger than image dimension, needs to be in [0..." + str(image.ndim()-1) + "].");
+  default_colourmap_ID = get_option_value ("colourmap", 0);
 
   //CONF option: MRPeekColourmapLevels
   //CONF default: 32
   //CONF set the default number of colourmap levels to use within mrpeek
   levels = get_option_value ("levels", File::Config::get_int ("MRPeekColourmapLevels", levels));
 
-  colourmaps.add (STATIC_CMAP);
-  colourmaps.add (colourmap_ID, levels);
+  images.clear();
+  for (size_t i = 0; i < argument.size(); ++i)
+    images.emplace_back (Image<value_type>::open (argument[i]), default_colourmap_ID, levels);
+
+  current_image_idx = 0;
+  auto& first = images[0];
+  high_axis = first.high_axis;
+  focus = first.focus;
+
+  do_plot = get_options ("plot").size();
+  plot_axis = get_option_value ("plot", plot_axis);
+  if (plot_axis >= int(first.image.ndim()))
+    throw Exception("plot axis larger than image dimension, needs to be in [0..." + str(first.image.ndim()-1) + "].");
 
   auto opt = get_options ("range");
   if (opt.size()) {
-    colourmaps[1].set_scaling_min_max (opt[0][0], opt[0][1]);
+    for (auto& entry : images)
+      entry.colourmaps[1].set_scaling_min_max (opt[0][0], opt[0][1]);
   }
 
   opt = get_options ("percentile_range");
@@ -1170,17 +1596,17 @@ void run ()
   opt = get_options ("focus");
   if (opt.size()) {
     vector<default_type> p = opt[0][0];
-    if (p.size() > image.ndim())
+    if (p.size() > first.image.ndim())
       throw Exception ("number of indices passed to -focus option exceeds image dimensions");
     for (unsigned int n = 0; n < p.size(); ++n) {
       if (std::isfinite (p[n])) {
         p[n] = Math::round<default_type>(p[n]);
-        if (p[n] < 0 || p[n] > image.size(n)-1)
+        if (p[n] < 0 || p[n] > first.image.size(n)-1)
           throw Exception ("position passed to -focus option is out of bounds for axis "+str(n));
         if (n < 3)
-          focus[n] = p[n];
+          focus[n] = first.focus[n] = p[n];
         else
-          image.index(n) = p[n];
+          first.image.index(n) = p[n];
       }
     }
   }
@@ -1189,7 +1615,7 @@ void run ()
     crosshair = false;
 
   //CONF option: MRPeekZoom
-  const value_type zoom_factor = get_option_value ("zoom", MR::File::Config::get_float ("MRPeekZoom", 1.0f));
+  zoom_factor = get_option_value ("zoom", MR::File::Config::get_float ("MRPeekZoom", 1.0f));
   if (zoom_factor <= 0)
     throw Exception ("zoom value needs to be positive");
 
@@ -1199,18 +1625,28 @@ void run ()
 
 #ifdef MRTRIX_WINDOWS
   interactive = false;
-  zoom = compute_zoom (image, zoom_factor);
-  INFO ("zoom: " + str(zoom));
-  std::cout << display (image, colourmaps) << "\n";
+  for (size_t i = 0; i < images.size(); ++i) {
+    current_image_idx = i;
+    focus = images[i].focus;
+    high_axis = images[i].high_axis;
+    zoom = compute_zoom (images[i].image, zoom_factor);
+    INFO ("zoom: " + str(zoom));
+    std::cout << display (images[i].image, images[i].colourmaps) << "\n";
+  }
 #else
   interactive = isatty (STDOUT_FILENO);
   if (get_options ("batch").size())
     interactive = false;
 
   if (!interactive) {
-    zoom = compute_zoom (image, zoom_factor);
-    INFO ("zoom: " + str(zoom));
-    std::cout << display (image, colourmaps) << "\n";
+    for (size_t i = 0; i < images.size(); ++i) {
+      current_image_idx = i;
+      focus = images[i].focus;
+      high_axis = images[i].high_axis;
+      zoom = compute_zoom (images[i].image, zoom_factor);
+      INFO ("zoom: " + str(zoom));
+      std::cout << display (images[i].image, images[i].colourmaps) << "\n";
+    }
     return;
   }
 
@@ -1220,11 +1656,11 @@ void run ()
     // start loop
     enter_raw_mode();
     Sixel::init();
-    zoom = compute_zoom (image, zoom_factor);
+    zoom = compute_zoom (images[0].image, zoom_factor);
     INFO ("zoom: " + str(zoom));
     std::cout << ClearScreen;
 
-    CallBack callback (image);
+    CallBack callback;
     EventLoop event_loop (callback);
     event_loop.run();
     exit_raw_mode();
