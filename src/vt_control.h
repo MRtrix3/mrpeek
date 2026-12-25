@@ -5,7 +5,7 @@
 #include "mrtrix.h"
 #include "debug.h"
 
-#define VT_READ_BUFSIZE 256
+#define VT_READ_BUFSIZE 1024
 
 namespace MR {
   namespace VT {
@@ -29,6 +29,12 @@ namespace MR {
 
     constexpr const char* MouseTrackingOn = "\x1b[?1002h";
     constexpr const char* MouseTrackingOff = "\x1b[?1002l";
+    constexpr const char* MouseSGROn = "\x1b[?1006h";
+    constexpr const char* MouseSGROff = "\x1b[?1006l";
+    constexpr const char* MouseSGRPixelOn = "\x1b[?1016h";
+    constexpr const char* MouseSGRPixelOff = "\x1b[?1016l";
+    constexpr const char* QueryMouseSGR = "\x1b[?1006$p";
+    constexpr const char* QueryMouseSGRPixel = "\x1b[?1016$p";
 
     constexpr const char* UpDownArrow = "\u2194";
     constexpr const char* LeftRightArrow = "\u2195";
@@ -36,6 +42,7 @@ namespace MR {
 
     constexpr const char* RequestCursorPosition = "\x1b[6n";
     constexpr const char* QueryIsSixelSupported = "\x1b[c";
+    constexpr const char* QueryCellSize = "\x1b[16t";
 
     constexpr char Escape = '\x1b';
     constexpr char CtrlC = '\x03';
@@ -48,9 +55,20 @@ namespace MR {
     constexpr int CSImask = 0x0100;
     constexpr int MouseEvent = 0x1000;
     constexpr int FunctionKey = 0x2000;
+    constexpr int DECRPM = 0x3000;
     constexpr int ShiftMask = 0x10000;
     constexpr int AltMask   = 0x20000;
     constexpr int CtrlMask  = 0x40000;
+
+    enum MouseMode {
+      MouseModeX10,
+      MouseModeSGRCell,
+      MouseModeSGRPixel
+    };
+
+    MouseMode mouse_mode ();
+    int cell_width ();
+    int cell_height ();
 
     enum MouseButton {
       MouseLeft, MouseMiddle, MouseRight,

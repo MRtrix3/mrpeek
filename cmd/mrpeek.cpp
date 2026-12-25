@@ -487,9 +487,20 @@ std::string plot (ImageType& image, int plot_axis)
 
 
 
+struct PanelRect {
+  int slice_axis;
+  int x_axis, y_axis;
+  int x0, y0;        // panel bounding box in sixel canvas pixels
+  int width, height;
+  int img_y0;        // top of slice image inside panel (y0 + dy)
+  int x_dim, y_dim;  // slice image dimensions in sixel pixels
+};
+vector<PanelRect> panels;
+
 std::string display_image (ImageType& image, const Sixel::CMap& cmap, int colourbar_offset)
 {
   std::string out;
+  panels.clear();
   if (orthoview) {
     const int backup_slice_axis = slice_axis;
 
@@ -514,6 +525,7 @@ std::string display_image (ImageType& image, const Sixel::CMap& cmap, int colour
       const int y_dim = regrid[slice_axis].size (y_axis);
       // recentring
       const int dy = (panel_y_dim - y_dim) / 2;
+      panels.push_back ({ slice_axis, x_axis, y_axis, x_pos, 0, x_dim, panel_y_dim, dy, x_dim, y_dim });
       auto view = encoder.viewport (x_pos, 0, regrid[slice_axis].size (x_axis), panel_y_dim);
       display_slice (image, regrid[slice_axis], view.viewport (0, dy), cmap);
 
@@ -540,6 +552,8 @@ std::string display_image (ImageType& image, const Sixel::CMap& cmap, int colour
     auto regrid = get_regridder (image, slice_axis);
     const int x_dim = regrid.size (x_axis);
     const int y_dim = regrid.size (y_axis);
+
+    panels.push_back ({ slice_axis, x_axis, y_axis, colourbar_offset, 0, x_dim, y_dim, 0, x_dim, y_dim });
 
     Sixel::Encoder encoder (colourbar_offset+x_dim, y_dim, colourmaps);
     if (colorbar) draw_colourbar (encoder.viewport (0, 0, COLOURBAR_WIDTH), cmap);
@@ -598,6 +612,9 @@ std::string display (ImageType& image, Sixel::ColourMaps& colourmaps)
         out += TextForegroundYellow;
       out += str(cmap.min(), 4) + TextReset + move_down(1) + CarriageReturn;
     }
+  }
+  else {
+    panels.clear();
   }
 
 
@@ -746,7 +763,7 @@ bool query_int (const std::string& prompt,
 class CallBack : public EventLoop::CallBack
 {
   public:
-    CallBack (ImageType& image) : image (image), xp (0), yp (0), need_update (true) { }
+    CallBack (ImageType& image) : image (image), xp (0), yp (0), drag_panel (-1), need_update (true) { }
 
     bool operator() (int event, const std::vector<int>& param) override
     {
@@ -760,8 +777,6 @@ class CallBack : public EventLoop::CallBack
         return true;;
       }
 
-      need_update = true;
-
       if (event == 'q' || event == VT::CtrlC)
         return false;
 
@@ -771,17 +786,67 @@ class CallBack : public EventLoop::CallBack
         int x = param[1];
         int y = param[2];
 
-        if (x-xp > 127) xp += 256;
-        if (xp-x > 127) xp -= 256;
-        if (y-yp > 127) yp += 256;
-        if (yp-y > 127) yp -= 256;
+        if (mouse_mode() == MouseModeX10) {
+          if (x-xp > 127) xp += 256;
+          if (xp-x > 127) xp -= 256;
+          if (y-yp > 127) yp += 256;
+          if (yp-y > 127) yp -= 256;
+        }
+
+        auto set_focus_from_pixel = [&] (int mx, int my, bool allow_switch_panel) -> bool {
+          const int sixel_x0 = show_text ? cell_width() : 0;
+          const int sixel_y0 = show_text ? cell_height() : 0;
+          const int sx = (mx - 1) - sixel_x0;
+          const int sy = (my - 1) - sixel_y0;
+
+          const PanelRect* target = nullptr;
+          if (!allow_switch_panel && drag_panel >= 0) {
+            for (const auto& p : panels) {
+              if (p.slice_axis == drag_panel) {
+                target = &p;
+                break;
+              }
+            }
+          }
+          if (!target) {
+            for (const auto& p : panels) {
+              if (sx >= p.x0 && sx < p.x0 + p.width && sy >= p.y0 && sy < p.y0 + p.height) {
+                target = &p;
+                break;
+              }
+            }
+          }
+          if (!target)
+            return false;
+
+          if (allow_switch_panel) {
+            slice_axis = target->slice_axis;
+            set_axes();
+            drag_panel = target->slice_axis;
+          }
+
+          const double px = sx - target->x0;
+          const double py = sy - target->img_y0;
+          const int fx = std::round ((target->x_dim - (px + 0.5)) / (image.spacing(target->x_axis) * zoom) - 0.5);
+          const int fy = std::round ((target->y_dim - (py + 0.5)) / (image.spacing(target->y_axis) * zoom) - 0.5);
+          focus[target->x_axis] = std::max (0, std::min (fx, int(image.size(target->x_axis)) - 1));
+          focus[target->y_axis] = std::max (0, std::min (fy, int(image.size(target->y_axis)) - 1));
+
+          DEBUG (MR::printf ("pixel click/drag (%d,%d) -> sixel(%d,%d) panel=%d -> focus[%d]=%d focus[%d]=%d",
+                mx, my, sx, sy, target->slice_axis,
+                target->x_axis, focus[target->x_axis],
+                target->y_axis, focus[target->y_axis]));
+          return true;
+        };
 
         switch (button) {
           case MouseWheelUp:
             focus[slice_axis] += mod ? 10 : 1;
+            need_update = true;
             break;
           case MouseWheelDown:
             focus[slice_axis] -= mod ? 10 : 1;
+            need_update = true;
             break;
           case MouseWheelLeft:
             event = mod ? (ShiftMask | Left) : Left;
@@ -789,12 +854,37 @@ class CallBack : public EventLoop::CallBack
           case MouseWheelRight:
             event = mod ? (ShiftMask | Right) : Right;
             break;
+          case MouseLeft:
+            if (mouse_mode() == MouseModeSGRPixel) {
+              drag_panel = -1;
+              if (set_focus_from_pixel (x, y, true))
+                need_update = true;
+            }
+            break;
           case MouseMoveLeft:
-            focus[x_axis] += xp-x;
-            focus[y_axis] += yp-y;
+            if (mouse_mode() == MouseModeSGRPixel) {
+              if (set_focus_from_pixel (x, y, false))
+                need_update = true;
+            }
+            else {
+              focus[x_axis] += xp-x;
+              focus[y_axis] += yp-y;
+              need_update = true;
+            }
             break;
           case MouseMoveRight:
-            colourmaps[1].update_scaling (x-xp, y-yp);
+            if (mouse_mode() == MouseModeSGRPixel) {
+              const float cw = cell_width() > 0 ? float(cell_width()) : 10.0f;
+              const float ch = cell_height() > 0 ? float(cell_height()) : 20.0f;
+              colourmaps[1].update_scaling ((x - xp) / cw, (y - yp) / ch);
+            }
+            else {
+              colourmaps[1].update_scaling (x-xp, y-yp);
+            }
+            need_update = true;
+            break;
+          case MouseRelease:
+            drag_panel = -1;
             break;
           default: break;
         }
@@ -804,6 +894,8 @@ class CallBack : public EventLoop::CallBack
         if (event == MouseEvent)
           return true;
       }
+
+      need_update = true;
 
       auto step_axis = [&] (int axis, int delta) {
         if (axis < 0 || axis >= int(image.ndim()))
@@ -952,6 +1044,7 @@ class CallBack : public EventLoop::CallBack
   private:
     ImageType& image;
     int xp, yp;
+    int drag_panel;
     bool need_update;
 };
 

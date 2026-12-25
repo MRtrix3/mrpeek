@@ -5,6 +5,7 @@
 #ifndef MRTRIX_WINDOWS
 # include <termios.h>
 # include <poll.h>
+# include <sys/ioctl.h>
 #endif
 
 
@@ -32,6 +33,118 @@ namespace MR {
 #ifndef MRTRIX_WINDOWS
       struct termios orig_termios;
 #endif
+      MouseMode current_mouse_mode = MouseModeX10;
+      int term_cell_width = 0;
+      int term_cell_height = 0;
+
+      void init_mouse_mode ()
+      {
+        current_mouse_mode = MouseModeX10;
+        term_cell_width = 0;
+        term_cell_height = 0;
+#ifndef MRTRIX_WINDOWS
+        DEBUG ("probing terminal for SGR pixel mouse mode (1016), SGR cell mouse mode (1006), and cell size...");
+        int status_1016 = -1;
+        int status_1006 = -1;
+
+        struct CallBack : public EventLoop::CallBack
+        {
+          CallBack (int& s1016, int& s1006, int& cw, int& ch) :
+            s1016 (s1016), s1006 (s1006), cw (cw), ch (ch), sent (false) { }
+          bool operator() (int event, const std::vector<int>& param) override {
+            if (!event) {
+              if (!sent) {
+                sent = true;
+                // Enable 1006 then 1016, query both via DECRQM, query cell pixel size (CSI 16t),
+                // and terminate with Primary DA (\x1b[c) so terminals without DECRQM/XTWINOPS
+                // still respond immediately:
+                std::cout << MouseSGROn << MouseSGRPixelOn
+                          << QueryMouseSGRPixel << QueryMouseSGR
+                          << QueryCellSize
+                          << QueryIsSixelSupported;
+                std::cout.flush();
+              }
+              return true;
+            }
+            if (event == DECRPM && param.size() >= 2) {
+              DEBUG ("DECRPM response: mode=" + str(param[0]) + ", status=" + str(param[1]));
+              if (param[0] == 1016)
+                s1016 = param[1];
+              else if (param[0] == 1006)
+                s1006 = param[1];
+              return true;
+            }
+            if (event == (CSImask | 't') && param.size() >= 3 && param[0] == 6) {
+              ch = param[1];
+              cw = param[2];
+              DEBUG ("terminal cell size from CSI 16t: " + str(cw) + "x" + str(ch) + " px");
+              return true;
+            }
+            if (event == (CSImask | 'c')) {
+              DEBUG ("DA1 sentinel received; finishing mouse mode probe");
+              return false;
+            }
+            return event != 'q' && event != CtrlC;
+          }
+          int& s1016;
+          int& s1006;
+          int& cw;
+          int& ch;
+          bool sent;
+        } callback (status_1016, status_1006, term_cell_width, term_cell_height);
+
+        EventLoop (callback).run();
+
+        if (term_cell_width <= 0 || term_cell_height <= 0) {
+          struct winsize ws;
+          if (ioctl (STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 &&
+              ws.ws_col > 0 && ws.ws_row > 0 &&
+              ws.ws_xpixel > 0 && ws.ws_ypixel > 0) {
+            term_cell_width = std::round (double(ws.ws_xpixel) / ws.ws_col);
+            term_cell_height = std::round (double(ws.ws_ypixel) / ws.ws_row);
+            DEBUG ("terminal cell size from TIOCGWINSZ: " + str(term_cell_width) + "x" + str(term_cell_height) + " px");
+          }
+          else {
+            DEBUG ("unable to determine terminal cell size in pixels");
+          }
+        }
+
+        if (status_1016 == 1 || status_1016 == 3) {
+          current_mouse_mode = MouseModeSGRPixel;
+          DEBUG ("SGR pixel mouse mode (1016) supported and enabled (status=" + str(status_1016) + ")");
+        }
+        else if (status_1006 == 1 || status_1006 == 2 || status_1006 == 3) {
+          std::cout << MouseSGRPixelOff << MouseSGROn;
+          std::cout.flush();
+          current_mouse_mode = MouseModeSGRCell;
+          DEBUG ("SGR pixel mouse mode (1016) unsupported (status=" + str(status_1016) +
+              "); falling back to SGR cell mouse mode (1006, status=" + str(status_1006) + ")");
+        }
+        else {
+          std::cout << MouseSGRPixelOff << MouseSGROff;
+          std::cout.flush();
+          current_mouse_mode = MouseModeX10;
+          DEBUG ("SGR mouse modes not confirmed via DECRQM (1016 status=" + str(status_1016) +
+              ", 1006 status=" + str(status_1006) + "); using legacy X10 mouse mode (1002)");
+        }
+#endif
+      }
+    }
+
+
+    MouseMode mouse_mode ()
+    {
+      return current_mouse_mode;
+    }
+
+    int cell_width ()
+    {
+      return term_cell_width;
+    }
+
+    int cell_height ()
+    {
+      return term_cell_height;
     }
 
 
@@ -62,6 +175,8 @@ namespace MR {
 
       std::cout << AlternateScreen << CursorOff << MouseTrackingOn;
       std::cout.flush();
+
+      init_mouse_mode();
     }
 
 
@@ -70,7 +185,7 @@ namespace MR {
 #ifndef MRTRIX_WINDOWS
       tcsetattr(STDIN_FILENO, TCSAFLUSH, &orig_termios);
 #endif
-      std::cout << MainScreen << CursorOn << MouseTrackingOff;
+      std::cout << MainScreen << CursorOn << MouseSGRPixelOff << MouseSGROff << MouseTrackingOff;
       std::cout.flush();
     }
 
@@ -137,12 +252,14 @@ namespace MR {
       if (c == 'M')
         return mouse ();
 
-      // ignore initial question mark if encountered. Not sure whether this is
-      // the right thing to do...
-      bool has_question = (c == '?');
-      if (has_question)
+      // Private-mode / parameter prefix byte (e.g. '?' in DA/DECRPM, '<' in SGR mouse):
+      uint8_t prefix = 0;
+      if (c == '?' || c == '<' || c == '>' || c == '=') {
+        prefix = c;
         c = next();
+      }
 
+      uint8_t intermediate = 0;
       std::string buf;
       for (int n = 0; n < 256; ++n) {
         if (c >= '0' && c <= '9')
@@ -150,6 +267,14 @@ namespace MR {
         else if (c == ';') {
           param.push_back (buf.size() ? to<int>(buf) : 0);
           buf.clear();
+        }
+        else if (c >= 0x20 && c <= 0x2F) {
+          // Intermediate byte(s) (e.g. '$' in DECRPM: CSI ? mode ; status $ y)
+          if (buf.size()) {
+            param.push_back (to<int>(buf));
+            buf.clear();
+          }
+          intermediate = c;
         }
         else if (c == Escape) {
           param.clear();
@@ -165,8 +290,23 @@ namespace MR {
         else {
           if (buf.size())
             param.push_back (to<int>(buf));
+
+          // SGR mouse event (modes 1006 / 1016): CSI < Cb ; Cx ; Cy M/m
+          if (prefix == '<' && !intermediate && (c == 'M' || c == 'm') && param.size() == 3) {
+            DEBUG (MR::printf ("SGR mouse (%s): raw=0x%02x x=%d y=%d (%c)",
+                  current_mouse_mode == MouseModeSGRPixel ? "pixel" : "cell",
+                  param[0], param[1], param[2], c));
+            if (c == 'm')
+              param[0] = (param[0] & 0x1C) | 0x03;
+            return callback (MouseEvent, param);
+          }
+
+          // DECRPM (DEC Report Mode): CSI ? mode ; status $ y
+          if (prefix == '?' && intermediate == '$' && c == 'y')
+            return callback (DECRPM, param);
+
           int event = CSImask | c;
-          if (!has_question) {
+          if (!prefix && !intermediate) {
             if (c >= 'A' && c <= 'D' && param.size() == 2 && (param[0] == 0 || param[0] == 1) && param[1] >= 2 && param[1] <= 16) {
               const int mod = param[1] - 1;
               if (mod & 0x01) event |= ShiftMask;
@@ -199,6 +339,8 @@ namespace MR {
       param.push_back (next()-0x20);
       param.push_back (next()-0x20);
       param.push_back (next()-0x20);
+
+      DEBUG (MR::printf ("X10 mouse: raw=0x%02x x=%d y=%d", param[0], param[1], param[2]));
 
       return callback (MouseEvent, param);
     }

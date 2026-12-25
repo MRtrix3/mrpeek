@@ -48,7 +48,7 @@ namespace MR {
         void invalidate_scaling () { _offset = _scale = NaN; }
         void set_scaling (float offset, float scale) { _offset = offset*ncolours; _scale = scale*ncolours; }
         void set_scaling_min_max (float vmin, float vmax) { float dv = vmax - vmin; set_scaling (-vmin/dv, 1.0f/dv ); }
-        void update_scaling (int x, int y) {
+        void update_scaling (float x, float y) {
           float mid = (ncolours*(0.5f - BrightnessIncrement*x) - _offset) / _scale;
           _scale = std::exp (std::log(_scale) - ContrastIncrement * y);
           _offset = 0.5f*ncolours - _scale*mid;
